@@ -5,10 +5,8 @@ After=network.target
 [Service]
 Type=simple
 User=root
-# Adjust Cwd if necessary to where the raytunnel source is cloned
-WorkingDirectory=/opt/raytunnel
-# Ensure virtualenv path or pip install executable is referenced correctly
-ExecStart=/usr/local/bin/raytunnel server --host 0.0.0.0 --port 8001 --tcp-port 8000 --token my_secret_token
+# ExecStart executable path (usually /usr/local/bin/raytunnel or in your venv)
+ExecStart=/usr/local/bin/raytunnel server --host 0.0.0.0 --port 8001 --tcp-port 8000 --token my_secret_token --domain s.yourdomain.com
 Restart=always
 RestartSec=5
 StandardOutput=syslog
