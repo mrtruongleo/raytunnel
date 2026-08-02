@@ -259,7 +259,19 @@ async def run_client(
         ssh_local_port = setup_ssh_daemon()
 
     console.print(f"[cyan]Connecting to tunnel server at {control_url}...[/cyan]")
-    
+
+    _connected_once = False
+    _active_tasks: set[asyncio.Task] = set()
+
+    async def _cancel_active_tasks():
+        """Cancel all in-flight channel tasks and wait for them to finish."""
+        if not _active_tasks:
+            return
+        for t in list(_active_tasks):
+            t.cancel()
+        await asyncio.gather(*_active_tasks, return_exceptions=True)
+        _active_tasks.clear()
+
     while True:
         try:
             async with websockets.connect(control_url, open_timeout=30) as ws:
@@ -276,10 +288,7 @@ async def run_client(
                 allocated_ssh_port = config.get("ssh_port")
                 server_host = server_clean.split(":")[0]
                 public_http_url = f"https://{allocated_subdomain}.{server_host}" if ssl else f"http://{allocated_subdomain}.{server_host}"
-                
-                console.print("\n" + "="*60)
-                console.print(f"[green]✔ Raytunnel Established Successfully![/green]")
-                console.print(f"  [bold]HTTP Web App URL:[/bold] [underline]{public_http_url}[/underline]")
+
                 if ssh and allocated_ssh_port:
                     key_path = os.path.expanduser("~/.ssh/raytunnel_id_ed25519")
                     try:
@@ -287,12 +296,9 @@ async def run_client(
                             private_key_content = kf.read().strip()
                     except Exception as e:
                         private_key_content = f"Error reading key: {e}"
-                    # console.print(f"  [bold]SSH Command:[/bold]      ssh -i ~/.ssh/raytunnel_id_ed25519 -p {allocated_ssh_port} root@{server_clean.split(':')[0]}")
-                    # console.print(f"  [bold]SSH Port:[/bold]         {allocated_ssh_port}")
-                    # console.print(f"  [bold]SSH Private Key (Copy & save to ~/.ssh/raytunnel_id_ed25519 on your PC):[/bold]")
-                    # console.print(f"\n{private_key_content}\n")
                 else:
                     private_key_content = ""
+
                 import raytunnel
                 raytunnel.allocated_info = {
                     "subdomain": allocated_subdomain,
@@ -301,7 +307,17 @@ async def run_client(
                     "key": private_key_content
                 }
                 raytunnel.allocated_event.set()
-                console.print("="*60 + "\n")
+
+                # Only print the full banner on the very first successful connection.
+                # Subsequent reconnects just log quietly to avoid spamming output.
+                if not _connected_once:
+                    _connected_once = True
+                    console.print("\n" + "="*60)
+                    console.print(f"[green]✔ Raytunnel Established Successfully![/green]")
+                    console.print(f"  [bold]HTTP Web App URL:[/bold] [underline]{public_http_url}[/underline]")
+                    console.print("="*60 + "\n")
+                else:
+                    logger.info("Raytunnel reconnected: %s", public_http_url)
 
                 # Listen for control messages
                 async for message in ws:
@@ -316,8 +332,8 @@ async def run_client(
                             logger.error(f"Cannot open channel for type '{channel_type}' as port is invalid.")
                             continue
 
-                        # Spawn task to handle the connection
-                        asyncio.create_task(
+                        # Track the task so we can cancel it on disconnect.
+                        task = asyncio.create_task(
                             handle_channel(
                                 server_url=control_url,
                                 channel_id=channel_id,
@@ -325,9 +341,14 @@ async def run_client(
                                 ssl=ssl
                             )
                         )
+                        _active_tasks.add(task)
+                        task.add_done_callback(_active_tasks.discard)
+
         except (websockets.exceptions.ConnectionClosed, OSError) as e:
-            console.print(f"[yellow]Connection lost ({e}). Reconnecting in 5 seconds...[/yellow]")
+            await _cancel_active_tasks()
+            logger.warning("Connection lost (%s). Reconnecting in 5 seconds...", e)
             await asyncio.sleep(5)
         except Exception as e:
-            console.print(f"[red]Unexpected client error: {e}[/red]")
+            await _cancel_active_tasks()
+            logger.error("Unexpected client error: %s", e)
             await asyncio.sleep(5)
