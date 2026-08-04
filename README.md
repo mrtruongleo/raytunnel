@@ -1,18 +1,17 @@
 # Raytunnel 🚀
 
-Raytunnel là một giải pháp reverse tunnel (HTTP và SSH forwarding) siêu nhẹ, bảo mật và được thiết kế tối giản nhằm thay thế cho Gradio/Ngrok. Thích hợp nhất cho việc tương tác giữa máy cá nhân và các remote instance (Kaggle, Colab, Cloud Server) kết nối trực tiếp về hệ thống Homelab.
+Raytunnel là một **reverse tunnel tự-host** (HTTP và SSH forwarding) siêu nhẹ, thiết kế cho môi trường **Homelab cá nhân** — nơi bạn vừa là người vận hành server, vừa là người dùng duy nhất.
 
----
+> [!NOTE]
+> **Raytunnel không phải ngôi thay thế Ngrok hay Gradio.** Ngrok và Gradio Tunneling là dịch vụ public cloud — tiện nhưng phụ thuộc vào hạ tầng bên thứ ba, có giới hạn băng thông, và dữ liệu đi qua server của họ. Raytunnel chạy **hoàn toàn trên hạ tầng của bạn**, tối ưu cho việc kết nối Kaggle/Colab về Homelab riêng — ai có token mới dùng được.
 
 ## 🌟 Tính năng nổi bật
 
-- **Tối giản & Tự chủ**: Hoạt động hoàn toàn trong user-space, không cần cấu hình tài khoản Unix hay SSH keys phức tạp trên Host OS của server.
-- **Tự động cấu hình SSH Daemon**: Client tự phát hiện, cấu hình và khởi chạy SSH Daemon (`sshd`) ở cổng 2222, tạo cặp khóa SSH động giúp bạn SSH trực tiếp vào remote instance (ví dụ: Kaggle) cực kỳ tiện lợi.
-- **Dynamic HTTP Host Routing**: Tự động phân tích trường `Host` trong HTTP request để điều hướng tới đúng client đăng ký (ví dụ: `my-worker.s.yourdomain.com`).
-- **Thân thiện với Notebook**: Có sẵn API bất đồng bộ chạy ngầm (`background=True`) để bạn gọi trực tiếp trong cell của Jupyter/Kaggle notebook mà không làm nghẽn luồng xử lý chính.
-- **Bảo mật tuyệt đối**:
-  - Xác thực kết nối điều khiển bằng Token bí mật.
-  - SSH daemon được cấu hình chỉ nhận khóa public key, cấm đăng nhập bằng mật khẩu (`PasswordAuthentication no`).
+- **Hoàn toàn tự-host**: Không phụ thuộc bất kỳ cloud service nào bên ngoài — dữ liệu chỉ đi qua server của bạn.
+- **Bảo mật bằng Token**: Chỉ worker nào có đúng token mới kết nối được — không có auth layer công khai nào.
+- **SSH Terminal**: Client tự khởi cấu hình `sshd` user-space, sinh key động — SSH trực tiếp vào Kaggle/Colab không cần setup phức tạp.
+- **Dynamic HTTP Routing**: Route theo `Host` header — nhiều worker chạy song song trên cùng một domain.
+- **Thân thiện Notebook**: API `raytunnel.start(background=True)` chạy ngầm trong Jupyter/Kaggle không block cell.
 
 ---
 
@@ -54,6 +53,134 @@ sequenceDiagram
 
 > [!IMPORTANT]
 > Reverse proxy cần **2 route riêng biệt**: `s.yourdomain.com` → cổng **8001** (control WebSocket + Dashboard), `*.s.yourdomain.com` → cổng **8000** (HTTP tunnel traffic). Nếu route tất cả về 8000, client sẽ gặp lỗi `HTTP 404` khi kết nối WebSocket control.
+
+---
+
+## ⚡ Quick Start — Chạy trong 5 phút
+
+Sau đây là ví dụ toàn luồng: một **GPU worker chạy OmniVoice trên Kaggle**, bạn kết nối và gọi API từ máy local qua tunnel.
+
+### Bước 1 — Chạy Raytunnel Server (Docker, trên Homelab)
+
+```bash
+# Tạo file .env
+cat > .env <<'EOF'
+RAYTUNNEL_TOKEN=my_super_secret_token_2024
+DOMAIN=s.yourdomain.com
+EOF
+
+# Chạy server — expose 3 loại cổng
+docker build -t raytunnel-server .
+docker run -d --name raytunnel \
+  --env-file .env \
+  -p 8000:8000 \
+  -p 8001:8001 \
+  -p 2200-2210:2200-2210 \
+  raytunnel-server
+ 
+
+# Kiểm tra server sẵn sàng
+curl http://localhost:8001
+# → {"status": "ok", "active_tunnels": 0}
+```
+
+> [!TIP]
+> Dùng Docker Compose? Xem [hướng dẫn đầy đủ ở mục 1](#1-triển-khai-server-trên-proxmox-container--vps) bên dưới.
+
+---
+
+### Bước 2 — Kết nối Worker từ Kaggle / Colab Notebook
+
+Chạy các cell sau trong notebook:
+
+**Cell 1 — Cài raytunnel + khởi động web app (OmniVoice):**
+```python
+!pip install raytunnel -q
+
+# Khởi chạy OmniVoice server ở cổng 8000 (thay bằng app của bạn)
+import subprocess
+subprocess.Popen(["python", "-m", "omnivoice.server", "--port", "8000"])
+```
+
+**Cell 2 — Kết nối tunnel:**
+```python
+import raytunnel
+
+# Trên Kaggle — đọc token từ Kaggle Secrets (Add-ons → Secrets)
+from kaggle_secrets import UserSecretsClient
+token = UserSecretsClient().get_secret("RAYTUNNEL_TOKEN")
+
+# Trên Colab — thay bằng:
+# from google.colab import userdata
+# token = userdata.get("RAYTUNNEL_TOKEN")
+
+handle = raytunnel.start(
+    server="s.yourdomain.com",     # domain của raytunnel server
+    token=token,                   # token phải khớp với server
+    http_port=8000,                # cổng web app đang chạy trên Kaggle
+    ssh=True,                      # bật SSH terminal
+    subdomain="omni-worker",       # URL sẽ là omni-worker.s.yourdomain.com
+    background=True
+)
+
+# Đợi tunnel thiết lập (thường 3-8 giây)
+raytunnel.allocated_event.wait(timeout=30)
+print(raytunnel.allocated_info)
+```
+
+Output mong đợi:
+```
+✔ Raytunnel Established Successfully!
+{
+  "url": "https://omni-worker.s.yourdomain.com",
+  "ssh_port": 2200,
+  "ssh_cmd": "ssh -i ~/.ssh/raytunnel_id_ed25519 -p 2200 root@s.yourdomain.com"
+}
+```
+
+---
+
+### Bước 3 — Gọi API từ máy local (App Client)
+
+Khi tunnel đã lên, **không cần thêm bất kỳ cấu hình nào**. Gọi API qua URL HTTPS bình thường:
+
+```python
+import requests
+
+BASE_URL = "https://omni-worker.s.yourdomain.com"
+
+# Health check — kiểm tra worker sẵn sàng
+resp = requests.get(f"{BASE_URL}/health")
+print(resp.json())
+# → {"status": "ok", "model": "omnivoice-v2", "device": "cuda"}
+
+# Inference OmniVoice — gửi audio để nhận kết quả xử lý
+with open("input.wav", "rb") as f:
+    resp = requests.post(
+        f"{BASE_URL}/inference",
+        files={"audio": ("input.wav", f, "audio/wav")},
+        data={"speaker": "target_speaker"},
+    )
+
+with open("output.wav", "wb") as f:
+    f.write(resp.content)
+
+print("Done! output.wav saved.")
+```
+
+SSH trực tiếp vào Kaggle instance:
+```bash
+# Lấy private key từ Kaggle (cần chạy 1 lần)
+# Trong notebook cell:
+# with open("/root/.ssh/raytunnel_id_ed25519") as f: print(f.read())
+# → Copy nội dung, paste vào ~/raytunnel_key trên máy local
+
+chmod 600 ~/raytunnel_key
+ssh -i ~/raytunnel_key -p 2200 root@s.yourdomain.com
+```
+
+> [!NOTE]
+> App client local **không cần token** — token chỉ cần ở phía Kaggle/Colab worker khi kết nối vào raytunnel server. Mọi HTTP request từ máy local đến `*.s.yourdomain.com` đi qua tunnel trong suốt.
 
 ---
 
@@ -283,7 +410,50 @@ proxy_set_header X-Forwarded-Proto $scheme;
 
 ---
 
-### 3. Cài đặt & Sử dụng Client (Trên Kaggle / Colab / Máy trạm)
+### 3. Cấu hình Token — Đồng bộ 3 phía
+
+Raytunnel xác thực kết nối bằng **một token bí mật duy nhất** — phải khớp nhau ở cả ba nơi:
+
+```
+[Server] ←— token —→ [Kaggle/Colab Worker] ←— tunnel —→ [App Client Local]
+```
+
+| Phía | Nơi đặt token | Ví dụ |
+|------|---------------|-------|
+| **Raytunnel Server** | Tham số `--token` hoặc biến môi trường `RAYTUNNEL_TOKEN` | Xem mục 1 ở trên |
+| **Kaggle/Colab Worker** | Tham số `--token` hoặc biến môi trường `RAYTUNNEL_TOKEN` | Xem mục 3 dưới đây |
+| **App Client Local** | Không cần — client local kết nối qua URL tunnel HTTPS/WSS, không qua token trực tiếp | Ví dụ: `requests.post("https://my-worker.s.yourdomain.com/predict", ...)` |
+
+> [!IMPORTANT]
+> Token chỉ dùng để **xác thực kết nối WebSocket control** giữa Kaggle/Colab worker và raytunnel server. Sau khi tunnel thiết lập, app client local truy cập qua URL HTTPS bình thường — **không cần token**. Bảo mật tầng ứng dụng (API key, auth header, v.v.) là trách nhiệm của web app bạn đang chạy trên Kaggle/Colab.
+
+#### Cách đặt token an toàn (tránh hardcode)
+
+**Trên Kaggle**: Dùng Kaggle Secrets (Add-ons → Secrets):
+```python
+from kaggle_secrets import UserSecretsClient
+import os
+
+secrets = UserSecretsClient()
+os.environ["RAYTUNNEL_TOKEN"] = secrets.get_secret("RAYTUNNEL_TOKEN")
+```
+
+**Trên Colab**: Dùng Colab Secrets (🔑 biểu tượng chìa khóa ở sidebar):
+```python
+from google.colab import userdata
+import os
+
+os.environ["RAYTUNNEL_TOKEN"] = userdata.get("RAYTUNNEL_TOKEN")
+```
+
+Sau khi set env, tất cả các lệnh `raytunnel client` sẽ tự đọc token từ `RAYTUNNEL_TOKEN` — không cần truyền `--token` tường minh:
+```bash
+raytunnel client --server s.yourdomain.com --port 8000 --subdomain my-kaggle-job
+```
+
+---
+
+### 4. Cài đặt & Sử dụng Client (Trên Kaggle / Colab / Máy trạm)
 
 ```bash
 # Cài đặt từ PyPI (khuyên dùng)
@@ -297,32 +467,52 @@ uv pip install git+https://github.com/mrtruongleo/raytunnel.git
 #### Cách A: Sử dụng Command Line (CLI)
 
 ```bash
-raytunnel client --server s.yourdomain.com --token your_very_strong_token --port 8000 --ssh --subdomain my-kaggle-job
+# Truyền token tường minh
+raytunnel client \
+  --server s.yourdomain.com \
+  --token your_very_strong_token \
+  --port 8000 \
+  --ssh \
+  --subdomain my-kaggle-job
+
+# Hoặc dùng biến môi trường RAYTUNNEL_TOKEN (không cần --token)
+export RAYTUNNEL_TOKEN="your_very_strong_token"
+raytunnel client --server s.yourdomain.com --port 8000 --ssh --subdomain my-kaggle-job
 ```
 
-#### Cách B: Chạy Programmatic trong Python / Jupyter Notebook
+#### Cách B: Chạy Programmatic qua `subprocess.Popen` (Kaggle)
 
 > [!WARNING]
 > **Kaggle không hỗ trợ background process qua `!command &`** — sẽ gặp lỗi `OSError: Background processes not supported`. Phải dùng `subprocess.Popen`.
 
 ```python
-import subprocess, time
+import subprocess, time, os
 
+# Bước 1: Load token từ Kaggle Secrets (hoặc set trực tiếp)
+from kaggle_secrets import UserSecretsClient
+os.environ["RAYTUNNEL_TOKEN"] = UserSecretsClient().get_secret("RAYTUNNEL_TOKEN")
+
+# Trên Colab, thay bằng:
+# from google.colab import userdata
+# os.environ["RAYTUNNEL_TOKEN"] = userdata.get("RAYTUNNEL_TOKEN")
+
+# Bước 2: Khởi động tunnel — token được đọc tự động từ RAYTUNNEL_TOKEN
 proc = subprocess.Popen(
     [
         "raytunnel", "client",
         "--server", "s.yourdomain.com",
-        "--token", "your_very_strong_token",
-        "--port", "8000",          # Cổng local của Web App (RVC, Gradio, v.v.)
+        # không cần --token vì đã set RAYTUNNEL_TOKEN ở env
+        "--port", "8000",          # Cổng local của Web App (Gradio, FastAPI, v.v.)
         "--ssh",                   # Bật SSH Terminal
         "--subdomain", "my-worker" # Subdomain mong muốn
     ],
+    env=os.environ,                # Truyền env có RAYTUNNEL_TOKEN vào subprocess
     stdout=open("raytunnel.log", "w"),
     stderr=subprocess.STDOUT
 )
 print(f"Raytunnel PID: {proc.pid}")
 
-# Chờ kết nối thiết lập
+# Bước 3: Chờ kết nối thiết lập (thường 3-8 giây)
 time.sleep(8)
 with open("raytunnel.log") as f:
     print(f.read())
@@ -339,6 +529,45 @@ Dừng tunnel:
 ```python
 proc.terminate()
 ```
+
+#### Cách C: Python API `raytunnel.start()` — Sạch nhất cho Notebook
+
+Đây là cách tinh gọn nhất, dùng Python API tích hợp sẵn của raytunnel, không cần quản lý subprocess thủ công:
+
+```python
+import raytunnel, os
+
+# Bước 1: Load token (Kaggle)
+from kaggle_secrets import UserSecretsClient
+token = UserSecretsClient().get_secret("RAYTUNNEL_TOKEN")
+
+# Trên Colab, thay bằng:
+# from google.colab import userdata
+# token = userdata.get("RAYTUNNEL_TOKEN")
+
+# Bước 2: Khởi động tunnel ở nền (background=True không block cell)
+handle = raytunnel.start(
+    server="s.yourdomain.com",
+    token=token,
+    http_port=8000,     # Cổng local của web app
+    ssh=True,           # Bật SSH Terminal
+    subdomain="my-worker",
+    background=True
+)
+
+# Bước 3: Đợi tunnel thiết lập và lấy thông tin kết nối
+raytunnel.allocated_event.wait(timeout=30)  # Chờ tối đa 30 giây
+print(raytunnel.allocated_info)
+# → {"url": "https://my-worker.s.yourdomain.com", "ssh_port": 2200, "ssh_cmd": "ssh ..."}
+```
+
+Dừng tunnel:
+```python
+handle.stop()
+```
+
+> [!NOTE]
+> `raytunnel.allocated_event` là `threading.Event` — `.wait(timeout=30)` block cho đến khi tunnel thiết lập xong hoặc hết timeout. Sau khi event được set, `raytunnel.allocated_info` chứa đầy đủ URL và SSH command.
 
 ---
 
@@ -380,7 +609,10 @@ Tất cả HTTP/HTTPS request (kể cả WebSocket) đều được tunnel tự 
 
 ---
 
-### 🔌 Tích hợp API từ máy local
+### 🔌 Tích hợp API từ máy local (App Client)
+
+> [!NOTE]
+> **App client local không cần token** — bạn chỉ cần URL tunnel HTTPS mà raytunnel cung cấp. Token chỉ liên quan đến bước xác thực WebSocket giữa Kaggle/Colab worker và raytunnel server.
 
 Raytunnel là **tunnel trong suốt** — toàn bộ HTTP traffic được chuyển tiếp nguyên vẹn đến app của bạn đang chạy trên remote. Raytunnel không tự cung cấp bất kỳ endpoint nghiệp vụ nào.
 
