@@ -14,4 +14,3 @@ wheels/
 docker/.env
 publish.md
 publish.sh
-.github
