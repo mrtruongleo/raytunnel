@@ -69,15 +69,13 @@ RAYTUNNEL_TOKEN=my_super_secret_token_2024
 DOMAIN=s.yourdomain.com
 EOF
 
-# Chạy server — expose 3 loại cổng
-docker build -t raytunnel-server .
+# Chạy server từ GHCR image — expose 3 loại cổng
 docker run -d --name raytunnel \
   --env-file .env \
   -p 8000:8000 \
   -p 8001:8001 \
   -p 2200-2210:2200-2210 \
-  raytunnel-server
- 
+  ghcr.io/mrtruongleo/raytunnel:main
 
 # Kiểm tra server sẵn sàng
 curl http://localhost:8001
@@ -281,12 +279,11 @@ curl http://localhost:8001   # → Dashboard hiện "No active tunnels"
 #### Cách C: Chạy qua Docker CLI trực tiếp
 
 ```bash
-docker build -t raytunnel-server .
 docker run -d --name raytunnel \
   -p 8000:8000 -p 8001:8001 -p 2200-2300:2200-2300 \
   -e RAYTUNNEL_TOKEN="your_very_strong_token" \
   -e DOMAIN="s.yourdomain.com" \
-  raytunnel-server
+  ghcr.io/mrtruongleo/raytunnel:main
 ```
 
 ---

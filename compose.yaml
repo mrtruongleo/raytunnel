@@ -1,8 +1,6 @@
 services:
   raytunnel-server:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/mrtruongleo/raytunnel:main
     container_name: raytunnel-server
     restart: unless-stopped
     ports:
