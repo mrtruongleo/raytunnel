@@ -1,6 +1,6 @@
 [project]
 name = "raytunnel"
-version = "0.1.3"
+version = "0.1.4"
 description = "A lightweight, secure reverse tunnel and SSH forwarding tool — Ngrok/Gradio alternative for Homelab."
 readme = "README.md"
 license = { text = "MIT" }
