@@ -8,10 +8,10 @@ Raytunnel là một **reverse tunnel tự-host** (HTTP và SSH forwarding) siêu
 ## 🌟 Tính năng nổi bật
 
 - **Hoàn toàn tự-host**: Không phụ thuộc bất kỳ cloud service nào bên ngoài — dữ liệu chỉ đi qua server của bạn.
-- **Bảo mật bằng Token**: Chỉ worker nào có đúng token mới kết nối được — không có auth layer công khai nào.
-- **SSH Terminal**: Client tự khởi cấu hình `sshd` user-space, sinh key động — SSH trực tiếp vào Kaggle/Colab không cần setup phức tạp.
-- **Dynamic HTTP Routing**: Route theo `Host` header — nhiều worker chạy song song trên cùng một domain.
-- **Thân thiện Notebook**: API `raytunnel.start(background=True)` chạy ngầm trong Jupyter/Kaggle không block cell.
+- **Tương thích Cloudflare Tunnel (Path-Based Routing)**: Mặc định route qua `https://s.yourdomain.com/<slug>` (ví dụ `https://s.ray.ac/rvc-abc123`) trên **1 cổng duy nhất `8001`** — không cần wildcard SSL 2 cấp `*.s.yourdomain.com` (vốn bị Cloudflare Free từ chối).
+- **RTC Mesh SSH (`raytc`)**: Tích hợp `rtc` (`--rtc-apikey` / `RTC_APIKEY`) để cấp IP mesh `100.64.0.x` cho SSH trực tiếp qua WebSocket/WireGuard relay — không cần mở dải port TCP `2200-2300` qua Cloudflare Tunnel.
+- **Bảo mật bằng Token**: Chỉ worker nào có đúng token mới kết nối được.
+- **Thân thiện Notebook**: API `raytunnel.start(background=True)` chạy ngầm trong Jupyter/Kaggle/Colab không block cell.
 
 ---
 
@@ -19,40 +19,38 @@ Raytunnel là một **reverse tunnel tự-host** (HTTP và SSH forwarding) siêu
 
 ```mermaid
 sequenceDiagram
-    participant Client as Kaggle / Remote Worker
-    participant Server as Raytunnel Server (s.yourdomain.com)
-    participant Proxy as Reverse Proxy (Traefik / NPM)
-    participant User as Terminal / Trình duyệt
+    participant Client as Kaggle / Colab / Remote Worker
+    participant CF as Cloudflare Tunnel (s.ray.ac)
+    participant Server as Raytunnel Server (:8001)
+    participant RTC as RTC Mesh (wss://rtc.ray.ac)
+    participant User as Terminal / Studio Backend
 
-    Client->>Server: Kết nối wss://s.yourdomain.com/ws/control + Auth Token
-    Server-->>Client: Trả về Subdomain: client-abc, SSH Port: 2200
-    
-    Note over User,Client: Chuyển tiếp HTTP Web App
-    User->>Proxy: Truy cập https://client-abc.s.yourdomain.com
-    Proxy->>Server: Forward HTTP → cổng 8000 (TCP router)
-    Server->>Client: Yêu cầu mở kênh HTTP
-    Client->>Server: Kết nối wss://s.yourdomain.com/ws/data?channel_id=xxx
-    Client->>Client: Forward tới web app local (cổng 8000)
-    Server-->>Client: Chuyển tiếp dữ liệu hai chiều (TCP <-> WS)
+    Client->>Server: wss://s.ray.ac/ws/control?token=...&subdomain=rvc123&route_mode=path
+    Server-->>Client: Slug: rvc123 → https://s.ray.ac/rvc123
+    Client->>RTC: rtc up (nếu có RTC_APIKEY) → 100.64.0.x
+    Client->>Server: rtc_info {rtc_ip: 100.64.0.x, ssh_port: 2222}
 
-    Note over User,Client: Kết nối SSH Terminal
-    User->>Server: Chạy ssh -p 2200 user@s.yourdomain.com
-    Server->>Client: Yêu cầu mở kênh SSH
-    Client->>Server: Kết nối wss://s.yourdomain.com/ws/data?channel_id=yyy
-    Client->>Client: Forward tới SSH Daemon nội bộ (cổng 2222)
-    Server-->>Client: Chuyển tiếp luồng terminal hai chiều
+    Note over User,Client: HTTP & WebSocket (Socket.IO) qua 1 cổng 8001
+    User->>CF: https://s.ray.ac/rvc123/socket.io/...
+    CF->>Server: Forward HTTP/WS → cổng 8001
+    Server->>Client: open_channel (wss://s.ray.ac/ws/data)
+    Client->>Client: Forward tới app local (127.0.0.1:8000)
+
+    Note over User,Client: SSH qua RTC Mesh (không cần mở port 2200-2300)
+    User->>RTC: ssh -p 2222 root@100.64.0.x
+    RTC-->>Client: WireGuard / WebSocket tunnel tới sshd (:2222)
 ```
 
-### Phân vai các cổng
+### Phân vai các cổng (v0.2.0+)
 
 | Cổng | Mục đích |
 |------|----------|
-| `8001` | FastAPI API + WebSocket control (`/ws/control`, `/ws/data`) + Dashboard |
-| `8000` | TCP raw proxy — đọc Host header và route HTTP traffic đến đúng client |
-| `2200-2300` | Dải cổng SSH động được server cấp phát cho từng tunnel |
+| `8001` | **Cổng chính duy nhất cho Cloudflare Tunnel**: FastAPI Control/Data WS (`/ws/control`, `/ws/data`), Path-Routing HTTP & WS (`/<slug>/*`), `/health`, `/dashboard` |
+| `8000` | *(Tuỳ chọn legacy)* TCP raw proxy cho `route_mode=subdomain` (`*.s.yourdomain.com`) |
+| `2200-2300` | *(Tắt mặc định)* Chỉ mở khi bật `RAYTUNNEL_LEGACY_SSH=1` hoặc `--legacy-ssh` |
 
 > [!IMPORTANT]
-> Reverse proxy cần **2 route riêng biệt**: `s.yourdomain.com` → cổng **8001** (control WebSocket + Dashboard), `*.s.yourdomain.com` → cổng **8000** (HTTP tunnel traffic). Nếu route tất cả về 8000, client sẽ gặp lỗi `HTTP 404` khi kết nối WebSocket control.
+> Với Cloudflare Tunnel, chỉ cần trỏ **1 hostname duy nhất** `s.yourdomain.com` → `http://<server-ip>:8001`. Không cần tạo `*.s.yourdomain.com`.
 
 ---
 
@@ -69,17 +67,12 @@ RAYTUNNEL_TOKEN=my_super_secret_token_2024
 DOMAIN=s.yourdomain.com
 EOF
 
-# Chạy server từ GHCR image — expose 3 loại cổng
-docker run -d --name raytunnel \
-  --env-file .env \
-  -p 8000:8000 \
-  -p 8001:8001 \
-  -p 2200-2210:2200-2210 \
-  ghcr.io/mrtruongleo/raytunnel:main
+# Chạy server với Docker Compose (build từ source hiện tại)
+docker compose up -d --build
 
 # Kiểm tra server sẵn sàng
-curl http://localhost:8001
-# → {"status": "ok", "active_tunnels": 0}
+curl http://localhost:8001/health
+# → {"status": "ok", "version": "0.2.0", "active_tunnels": 0, "route_mode": "path"}
 ```
 
 > [!TIP]

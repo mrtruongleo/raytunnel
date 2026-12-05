@@ -18,9 +18,12 @@ def main():
 @click.option("--token", "-t", required=True, envvar="RAYTUNNEL_TOKEN", help="Authentication token for the server")
 @click.option("--port", "-p", default=8000, type=int, help="Local HTTP port to forward (e.g. your web app port)")
 @click.option("--ssh/--no-ssh", default=True, help="Enable SSH forward terminal (launches user-space sshd)")
-@click.option("--subdomain", "-d", default=None, help="Desired custom subdomain prefix (e.g. 'my-app')")
+@click.option("--subdomain", "-d", default=None, help="Desired custom slug / subdomain prefix (e.g. 'rvc-abc123')")
 @click.option("--ssl/--no-ssl", default=True, help="Use WebSocket Secure (wss://) connection")
-def client(server, token, port, ssh, subdomain, ssl):
+@click.option("--rtc-apikey", default=None, envvar="RTC_APIKEY", help="Optional rtc (raytc) API key for overlay mesh SSH")
+@click.option("--rtc-relay", default=None, envvar="RTC_RELAY", help="Optional rtc relay URL (e.g. wss://rtc.ray.ac)")
+@click.option("--route-mode", type=click.Choice(["path", "subdomain"]), default="path", show_default=True, help="Public URL routing mode")
+def client(server, token, port, ssh, subdomain, ssl, rtc_apikey, rtc_relay, route_mode):
     """Start the tunnel client forwarding local HTTP and SSH to the server."""
     try:
         asyncio.run(
@@ -30,7 +33,10 @@ def client(server, token, port, ssh, subdomain, ssl):
                 http_port=port,
                 ssh=ssh,
                 subdomain=subdomain,
-                ssl=ssl
+                ssl=ssl,
+                rtc_apikey=rtc_apikey,
+                rtc_relay=rtc_relay,
+                route_mode=route_mode,
             )
         )
     except KeyboardInterrupt:
@@ -46,7 +52,8 @@ def client(server, token, port, ssh, subdomain, ssl):
 @click.option("--tcp-port", default=8000, type=int, help="TCP HTTP Host-routing entrypoint port")
 @click.option("--token", "-t", required=True, envvar="RAYTUNNEL_TOKEN", help="Token clients must provide to connect")
 @click.option("--domain", "-d", default="s.yourdomain.com", help="Main domain of the server for routing")
-def server(host, port, tcp_port, token, domain):
+@click.option("--legacy-ssh/--no-legacy-ssh", default=False, envvar="RAYTUNNEL_LEGACY_SSH", help="Also bind legacy raw TCP SSH ports (2200-2300)")
+def server(host, port, tcp_port, token, domain, legacy_ssh):
     """Start the raytunnel server."""
     try:
         asyncio.run(
@@ -55,7 +62,8 @@ def server(host, port, tcp_port, token, domain):
                 api_port=port,
                 tcp_port=tcp_port,
                 token=token,
-                domain=domain
+                domain=domain,
+                legacy_ssh=legacy_ssh,
             )
         )
     except KeyboardInterrupt:

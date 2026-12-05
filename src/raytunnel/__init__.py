@@ -3,14 +3,14 @@ import threading
 from typing import Optional
 from raytunnel.client import run_client
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 allocated_info = {}
 # Event that is set once allocated_info has been populated by the client.
 # Call allocated_event.wait(timeout=N) in the caller to block until the
 # tunnel is established rather than busy-polling.
 allocated_event = threading.Event()
 
-def _run_async_loop(loop, server, token, http_port, ssh, subdomain, ssl):
+def _run_async_loop(loop, server, token, http_port, ssh, subdomain, ssl, rtc_apikey=None, rtc_relay=None, route_mode="path"):
     asyncio.set_event_loop(loop)
     try:
         loop.run_until_complete(
@@ -20,7 +20,10 @@ def _run_async_loop(loop, server, token, http_port, ssh, subdomain, ssl):
                 http_port=http_port,
                 ssh=ssh,
                 subdomain=subdomain,
-                ssl=ssl
+                ssl=ssl,
+                rtc_apikey=rtc_apikey,
+                rtc_relay=rtc_relay,
+                route_mode=route_mode,
             )
         )
     except Exception as e:
@@ -48,7 +51,10 @@ def start(
     ssh: bool = True,
     subdomain: Optional[str] = None,
     ssl: bool = True,
-    background: bool = False
+    background: bool = False,
+    rtc_apikey: Optional[str] = None,
+    rtc_relay: Optional[str] = None,
+    route_mode: str = "path",
 ) -> Optional[TunnelHandle]:
     """
     Starts the raytunnel client.
@@ -61,7 +67,7 @@ def start(
         loop = asyncio.new_event_loop()
         thread = threading.Thread(
             target=_run_async_loop,
-            args=(loop, server, token, http_port, ssh, subdomain, ssl),
+            args=(loop, server, token, http_port, ssh, subdomain, ssl, rtc_apikey, rtc_relay, route_mode),
             daemon=True
         )
         thread.start()
@@ -74,7 +80,10 @@ def start(
                 http_port=http_port,
                 ssh=ssh,
                 subdomain=subdomain,
-                ssl=ssl
+                ssl=ssl,
+                rtc_apikey=rtc_apikey,
+                rtc_relay=rtc_relay,
+                route_mode=route_mode,
             )
         )
         return None

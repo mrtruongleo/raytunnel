@@ -1,16 +1,20 @@
 import asyncio
+import base64
 import hashlib
+import json
 import logging
 import os
 import re
 import secrets
+import socket
+import struct
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import uvicorn
 from fastapi import Cookie, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
 logger = logging.getLogger("raytunnel.server")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -39,15 +43,18 @@ SSH_PORT_START = 2200
 SSH_PORT_END = 2300
 TOKEN = "secret-tunnel-token"
 DOMAIN = "s.yourdomain.com"
+LEGACY_SSH_ENABLED = os.environ.get("RAYTUNNEL_LEGACY_SSH", "0") == "1"
+RESERVED_SLUGS = {"ws", "dashboard", "health", "api", "favicon.ico", "robots.txt"}
 
 # ---------------------------------------------------------------------------
 # Dashboard auth — password stored as a bcrypt-compatible PBKDF2 hash.
-# File: <server working dir>/.raytunnel_dashboard_secret
+# File: $RAYTUNNEL_SECRET_FILE or $RAYTUNNEL_DATA_DIR/.raytunnel_dashboard_secret
 # ---------------------------------------------------------------------------
+_DATA_DIR = Path(os.environ.get("RAYTUNNEL_DATA_DIR", str(Path.home())))
 _DASHBOARD_SECRET_FILE = Path(
     os.environ.get(
         "RAYTUNNEL_SECRET_FILE",
-        Path.home() / ".raytunnel_dashboard_secret",
+        _DATA_DIR / ".raytunnel_dashboard_secret",
     )
 )
 _DASHBOARD_SESSION_TOKENS: set = set()  # In-memory valid session tokens
@@ -337,6 +344,19 @@ async def root(request: Request):
     return RedirectResponse(url="/dashboard", status_code=302)
 
 
+@app.get("/health")
+async def health():
+    """Health check endpoint for monitoring and Cloudflare Tunnel verification."""
+    from raytunnel import __version__
+    return {
+        "status": "ok",
+        "version": __version__,
+        "active_tunnels": len(active_tunnels),
+        "domain": DOMAIN,
+        "route_mode": "path",
+    }
+
+
 @app.get("/dashboard")
 async def dashboard(request: Request):
     """Protected dashboard — shows active tunnels to authenticated admins."""
@@ -347,13 +367,19 @@ async def dashboard(request: Request):
 
     cards = ""
     for sub, info in active_tunnels.items():
-        url = f"https://{sub}.{DOMAIN}"
-        ssh_port = info.get("ssh_port", "N/A")
+        route_mode = info.get("route_mode", "path")
+        url = f"https://{sub}.{DOMAIN}" if route_mode == "subdomain" else f"https://{DOMAIN}/{sub}"
+        ssh_port = info.get("ssh_port")
+        rtc_ip = info.get("rtc_ip")
+        rtc_line = f"<p>RTC Mesh: <strong>{rtc_ip}</strong></p>" if rtc_ip else ""
+        ssh_line = f"<p>Legacy SSH Port: <strong>{ssh_port}</strong></p>" if ssh_port else ""
+        if not rtc_line and not ssh_line:
+            ssh_line = "<p>SSH: <strong>RTC / Pending</strong></p>"
         cards += (
             f'<div class="card">'
-            f'<span class="badge">● Online</span>'
+            f'<span class="badge">● Online ({route_mode})</span>'
             f"<h2>{url}</h2>"
-            f'<p>SSH Port: <strong>{ssh_port}</strong></p>'
+            f"{rtc_line}{ssh_line}"
             f"</div>"
         )
     if not cards:
@@ -483,7 +509,12 @@ async def setup_submit(request: Request):
 # ===========================================================================
 
 @app.websocket("/ws/control")
-async def ws_control(websocket: WebSocket, token: str, subdomain: Optional[str] = None):
+async def ws_control(
+    websocket: WebSocket,
+    token: str,
+    subdomain: Optional[str] = None,
+    route_mode: str = "path",
+):
     """
     Control channel for the tunnel client. Authenticates the client, allocates
     resources, and keeps the channel alive.
@@ -494,16 +525,17 @@ async def ws_control(websocket: WebSocket, token: str, subdomain: Optional[str] 
 
     await websocket.accept()
 
-    # Sanitize requested subdomain
+    # Sanitize requested subdomain / slug
     if not subdomain:
         subdomain = f"client-{uuid.uuid4().hex[:6]}"
     else:
         subdomain = re.sub(r"[^a-zA-Z0-9-]", "", subdomain).lower()
         if not subdomain:
             subdomain = f"client-{uuid.uuid4().hex[:6]}"
+    if subdomain in RESERVED_SLUGS:
+        subdomain = f"app-{subdomain}"
 
     # --- Collision-safe subdomain resolution ---
-    # Instead of evicting the old session, find an available name variant (rvc → rvc-2 → rvc-3 …)
     original_subdomain = subdomain
     subdomain = _resolve_subdomain(subdomain)
     if subdomain != original_subdomain:
@@ -511,114 +543,139 @@ async def ws_control(websocket: WebSocket, token: str, subdomain: Optional[str] 
             f"Subdomain '{original_subdomain}' already active — assigned '{subdomain}' instead."
         )
 
-    try:
-        ssh_port = await allocate_ssh_port()
-    except Exception as e:
-        logger.error(f"Failed to allocate SSH port: {e}")
-        await websocket.send_json({"status": "error", "message": "No port available on server"})
-        await websocket.close()
-        return
-
     session_id = uuid.uuid4().hex
+    ssh_port: Optional[int] = None
+    ssh_server: Optional[asyncio.Server] = None
 
-    # Create dynamic SSH TCP Server (binds on 0.0.0.0 so you can SSH in from outside)
-    async def handle_ssh_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        channel_id = str(uuid.uuid4())
-        logger.info(f"New SSH connection on port {ssh_port}. Registering channel {channel_id}")
+    if LEGACY_SSH_ENABLED:
+        try:
+            ssh_port = await allocate_ssh_port()
+        except Exception as e:
+            logger.error(f"Failed to allocate SSH port: {e}")
+            await websocket.send_json({"status": "error", "message": "No port available on server"})
+            await websocket.close()
+            return
 
-        loop = asyncio.get_running_loop()
-        close_fut = loop.create_future()
-        connected_fut = loop.create_future()
-        active_tunnels[subdomain]["pending_channels"][channel_id] = {
-            "tcp_reader": reader,
-            "tcp_writer": writer,
-            "initial_data": b"",
-            "close_fut": close_fut,
-            "connected_fut": connected_fut,
-        }
+        async def handle_ssh_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            channel_id = str(uuid.uuid4())
+            logger.info(f"New SSH connection on port {ssh_port}. Registering channel {channel_id}")
+
+            loop = asyncio.get_running_loop()
+            close_fut = loop.create_future()
+            connected_fut = loop.create_future()
+            active_tunnels[subdomain]["pending_channels"][channel_id] = {
+                "tcp_reader": reader,
+                "tcp_writer": writer,
+                "initial_data": b"",
+                "close_fut": close_fut,
+                "connected_fut": connected_fut,
+            }
+
+            try:
+                info = active_tunnels.get(subdomain)
+                if not info or info.get("session_id") != session_id:
+                    writer.close()
+                    return
+                await websocket.send_json({
+                    "action": "open_channel",
+                    "channel_id": channel_id,
+                    "type": "ssh",
+                })
+                try:
+                    await asyncio.wait_for(connected_fut, timeout=60.0)
+                except asyncio.TimeoutError:
+                    writer.close()
+                    return
+                try:
+                    await close_fut
+                except asyncio.CancelledError:
+                    pass
+            except Exception as err:
+                logger.error(f"Error handling SSH connection: {err}")
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+            finally:
+                active_tunnels.get(subdomain, {}).get("pending_channels", {}).pop(channel_id, None)
 
         try:
-            info = active_tunnels.get(subdomain)
-            if not info or info.get("session_id") != session_id:
-                logger.debug(f"Session {session_id} for '{subdomain}' already gone; dropping SSH channel")
-                writer.close()
-                return
-            await websocket.send_json({
-                "action": "open_channel",
-                "channel_id": channel_id,
-                "type": "ssh",
-            })
-            try:
-                await asyncio.wait_for(connected_fut, timeout=60.0)
-            except asyncio.TimeoutError:
-                logger.warning(f"SSH handshake timed out for channel {channel_id}")
-                writer.close()
-                return
-            try:
-                await close_fut
-            except asyncio.CancelledError:
-                pass
-        except Exception as err:
-            logger.error(f"Error handling SSH connection: {err}")
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        finally:
-            active_tunnels.get(subdomain, {}).get("pending_channels", {}).pop(channel_id, None)
+            ssh_server = await asyncio.start_server(handle_ssh_conn, "0.0.0.0", ssh_port)
+        except Exception as e:
+            logger.error(f"Failed to start SSH server on port {ssh_port}: {e}")
+            used_ssh_ports.discard(ssh_port)
+            await websocket.send_json({"status": "error", "message": "Failed to open SSH port on server"})
+            await websocket.close()
+            return
 
-    try:
-        ssh_server = await asyncio.start_server(handle_ssh_conn, "0.0.0.0", ssh_port)
-    except Exception as e:
-        logger.error(f"Failed to start SSH server on port {ssh_port}: {e}")
-        used_ssh_ports.discard(ssh_port)
-        await websocket.send_json({"status": "error", "message": "Failed to open SSH port on server"})
-        await websocket.close()
-        return
+    public_url = f"https://{subdomain}.{DOMAIN}" if route_mode == "subdomain" else f"https://{DOMAIN}/{subdomain}"
 
     # Register tunnel
     active_tunnels[subdomain] = {
         "session_id": session_id,
         "control_ws": websocket,
+        "route_mode": route_mode,
+        "public_url": public_url,
         "ssh_port": ssh_port,
         "ssh_server": ssh_server,
+        "rtc_ip": None,
+        "rtc_hostname": None,
+        "rtc_ssh_port": None,
         "pending_channels": {},
     }
 
-    logger.info(f"Registered tunnel '{subdomain}' forwarding SSH on port {ssh_port}")
+    logger.info(f"Registered tunnel '{subdomain}' (mode={route_mode}, legacy_ssh={ssh_port})")
 
-    # Notify client of the (possibly re-named) subdomain
+    # Notify client of the (possibly re-named) slug
     await websocket.send_json({
         "status": "success",
         "subdomain": subdomain,
+        "route_mode": route_mode,
+        "public_url": public_url,
         "ssh_port": ssh_port,
         "server": DOMAIN,
     })
 
-    # Keep-alive ping loop
-    try:
+    # Keep-alive ping + control message listener (for rtc_info updates)
+    async def _ping_loop() -> None:
         while True:
             await asyncio.sleep(30)
             info = active_tunnels.get(subdomain)
             if not info or info.get("session_id") != session_id:
                 break
+            await websocket.send_json({"action": "ping"})
+
+    ping_task = asyncio.create_task(_ping_loop())
+    try:
+        while True:
+            raw_msg = await websocket.receive_text()
             try:
-                await websocket.send_json({"action": "ping"})
+                msg = json.loads(raw_msg)
             except Exception:
-                break
+                continue
+            if msg.get("action") == "rtc_info":
+                info = active_tunnels.get(subdomain)
+                if info and info.get("session_id") == session_id:
+                    info["rtc_ip"] = msg.get("rtc_ip")
+                    info["rtc_hostname"] = msg.get("rtc_hostname")
+                    info["rtc_ssh_port"] = msg.get("ssh_port")
+                    logger.info(f"Updated rtc_info for '{subdomain}': {info['rtc_ip']}")
     except WebSocketDisconnect:
         logger.info(f"Client '{subdomain}' disconnected.")
     except Exception as e:
         logger.error(f"Error on control websocket for '{subdomain}': {e}")
     finally:
+        ping_task.cancel()
         info = active_tunnels.get(subdomain)
         if info and info.get("session_id") == session_id:
             active_tunnels.pop(subdomain, None)
-            info["ssh_server"].close()
-            await info["ssh_server"].wait_closed()
-            used_ssh_ports.discard(info["ssh_port"])
-            logger.info(f"Cleaned up tunnel '{subdomain}' and released port {info['ssh_port']}.")
+            if info.get("ssh_server") is not None:
+                info["ssh_server"].close()
+                await info["ssh_server"].wait_closed()
+            if info.get("ssh_port") is not None:
+                used_ssh_ports.discard(info["ssh_port"])
+            logger.info(f"Cleaned up tunnel '{subdomain}'.")
 
 
 # ===========================================================================
@@ -658,6 +715,340 @@ async def ws_data(websocket: WebSocket, channel_id: str):
     finally:
         if not close_fut.done():
             close_fut.set_result(True)
+
+
+# ===========================================================================
+# Path-Based HTTP & WebSocket Proxy (Port 8001 — Cloudflare Tunnel compatible)
+# ===========================================================================
+
+_HOP_BY_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade",
+}
+
+
+async def _open_tunnel_channel(tunnel: Dict[str, Any], channel_type: str, initial_data: bytes):
+    """Open an in-memory socketpair channel to the tunnel client."""
+    sock_a, sock_b = socket.socketpair()
+    sock_a.setblocking(False)
+    sock_b.setblocking(False)
+
+    local_reader, local_writer = await asyncio.open_connection(sock=sock_a)
+    srv_reader, srv_writer = await asyncio.open_connection(sock=sock_b)
+
+    channel_id = str(uuid.uuid4())
+    loop = asyncio.get_running_loop()
+    close_fut = loop.create_future()
+    connected_fut = loop.create_future()
+
+    tunnel["pending_channels"][channel_id] = {
+        "tcp_reader": local_reader,
+        "tcp_writer": local_writer,
+        "initial_data": initial_data,
+        "close_fut": close_fut,
+        "connected_fut": connected_fut,
+    }
+
+    try:
+        await tunnel["control_ws"].send_json({
+            "action": "open_channel",
+            "channel_id": channel_id,
+            "type": channel_type,
+        })
+        await asyncio.wait_for(connected_fut, timeout=30.0)
+    except Exception:
+        tunnel["pending_channels"].pop(channel_id, None)
+        srv_writer.close()
+        local_writer.close()
+        raise
+
+    return srv_reader, srv_writer, close_fut
+
+
+async def _read_chunked_body(reader: asyncio.StreamReader):
+    """Async generator decoding HTTP/1.1 chunked transfer-encoding."""
+    while True:
+        size_line = await reader.readline()
+        if not size_line:
+            break
+        size_str = size_line.split(b";", 1)[0].strip()
+        if not size_str:
+            continue
+        chunk_size = int(size_str, 16)
+        if chunk_size == 0:
+            # Consume trailing CRLF
+            await reader.readline()
+            break
+        data = await reader.readexactly(chunk_size)
+        yield data
+        await reader.readexactly(2)  # trailing \r\n
+
+
+async def _proxy_http_to_tunnel(request: Request, slug: str, rest: str = ""):
+    if slug not in active_tunnels:
+        html = (
+            "<html><head><title>502 Tunnel Not Found</title></head>"
+            '<body style="font-family:sans-serif;text-align:center;padding-top:100px">'
+            '<h1 style="color:#e51c23">502 Tunnel Offline</h1>'
+            f"<p>The tunnel <strong>{slug}</strong> is offline or not registered.</p>"
+            "</body></html>"
+        )
+        return HTMLResponse(content=html, status_code=502)
+
+    tunnel = active_tunnels[slug]
+    target_path = f"/{rest}" if rest else "/"
+    if request.url.query:
+        target_path = f"{target_path}?{request.url.query}"
+
+    body = await request.body()
+    lines = [f"{request.method} {target_path} HTTP/1.1", "Host: 127.0.0.1", "Connection: close"]
+    for k, v in request.headers.items():
+        lk = k.lower()
+        if lk in _HOP_BY_HOP_HEADERS or lk in ("host", "content-length", "accept-encoding"):
+            continue
+        lines.append(f"{k}: {v}")
+    lines.append("Accept-Encoding: identity")
+    if body or request.method in ("POST", "PUT", "PATCH"):
+        lines.append(f"Content-Length: {len(body)}")
+    raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+
+    try:
+        srv_reader, srv_writer, _ = await _open_tunnel_channel(tunnel, "http", raw_req)
+    except Exception as e:
+        logger.warning(f"[PATH-PROXY] Failed opening channel for '{slug}': {e}")
+        return Response(content=b"502 Tunnel Disconnected", status_code=502)
+
+    try:
+        header_block = await asyncio.wait_for(srv_reader.readuntil(b"\r\n\r\n"), timeout=30.0)
+    except Exception as e:
+        srv_writer.close()
+        logger.warning(f"[PATH-PROXY] Upstream header error for '{slug}': {e}")
+        return Response(content=b"502 Upstream Error", status_code=502)
+
+    header_lines = header_block[:-4].decode("latin-1", errors="replace").split("\r\n")
+    status_parts = header_lines[0].split(" ", 2)
+    status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 502
+
+    resp_headers: Dict[str, str] = {}
+    is_chunked = False
+    content_length: Optional[int] = None
+    for hline in header_lines[1:]:
+        if ":" not in hline:
+            continue
+        hk, hv = hline.split(":", 1)
+        hk_s, hv_s = hk.strip(), hv.strip()
+        lk = hk_s.lower()
+        if lk == "transfer-encoding" and "chunked" in hv_s.lower():
+            is_chunked = True
+            continue
+        if lk == "content-length":
+            try:
+                content_length = int(hv_s)
+            except ValueError:
+                pass
+            continue
+        if lk in _HOP_BY_HOP_HEADERS:
+            continue
+        resp_headers[hk_s] = hv_s
+
+    if request.method == "HEAD":
+        srv_writer.close()
+        return Response(content=b"", status_code=status_code, headers=resp_headers)
+
+    async def body_stream():
+        try:
+            if is_chunked:
+                async for chunk in _read_chunked_body(srv_reader):
+                    yield chunk
+            elif content_length is not None:
+                remaining = content_length
+                while remaining > 0:
+                    data = await srv_reader.read(min(16384, remaining))
+                    if not data:
+                        break
+                    remaining -= len(data)
+                    yield data
+            else:
+                while True:
+                    data = await srv_reader.read(16384)
+                    if not data:
+                        break
+                    yield data
+        finally:
+            srv_writer.close()
+            try:
+                await srv_writer.wait_closed()
+            except Exception:
+                pass
+
+    return StreamingResponse(body_stream(), status_code=status_code, headers=resp_headers)
+
+
+@app.api_route("/{slug}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+async def path_proxy_root(request: Request, slug: str):
+    return await _proxy_http_to_tunnel(request, slug, "")
+
+
+@app.api_route("/{slug}/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+async def path_proxy_subpath(request: Request, slug: str, rest: str):
+    return await _proxy_http_to_tunnel(request, slug, rest)
+
+
+def _encode_ws_frame(opcode: int, payload: bytes, mask: bool = True) -> bytes:
+    """Encode a single RFC 6455 WebSocket frame."""
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    length = len(payload)
+    mask_bit = 0x80 if mask else 0
+    if length < 126:
+        header.append(mask_bit | length)
+    elif length < 65536:
+        header.append(mask_bit | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(mask_bit | 127)
+        header.extend(struct.pack("!Q", length))
+    if mask:
+        mask_key = os.urandom(4)
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        return bytes(header) + masked
+    return bytes(header) + payload
+
+
+async def _read_ws_frame(reader: asyncio.StreamReader):
+    """Read a single RFC 6455 WebSocket frame -> (fin, opcode, payload)."""
+    b1, b2 = await reader.readexactly(2)
+    fin = bool(b1 & 0x80)
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", await reader.readexactly(2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", await reader.readexactly(8))
+    mask_key = await reader.readexactly(4) if masked else b""
+    payload = await reader.readexactly(length) if length else b""
+    if masked:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return fin, opcode, payload
+
+
+async def _proxy_ws_to_tunnel(websocket: WebSocket, slug: str, rest: str = ""):
+    if slug not in active_tunnels:
+        await websocket.close(code=1013, reason="Tunnel offline")
+        return
+
+    tunnel = active_tunnels[slug]
+    target_path = f"/{rest}" if rest else "/"
+    if websocket.url.query:
+        target_path = f"{target_path}?{websocket.url.query}"
+
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    upgrade_lines = [
+        f"GET {target_path} HTTP/1.1",
+        "Host: 127.0.0.1",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {ws_key}",
+        "Sec-WebSocket-Version: 13",
+    ]
+    for hk in ("sec-websocket-protocol", "origin", "cookie", "user-agent"):
+        hv = websocket.headers.get(hk)
+        if hv:
+            upgrade_lines.append(f"{hk}: {hv}")
+    raw_upgrade = ("\r\n".join(upgrade_lines) + "\r\n\r\n").encode("latin-1")
+
+    try:
+        srv_reader, srv_writer, _ = await _open_tunnel_channel(tunnel, "http", raw_upgrade)
+        resp_head = await asyncio.wait_for(srv_reader.readuntil(b"\r\n\r\n"), timeout=15.0)
+    except Exception as e:
+        logger.warning(f"[WS-PROXY] Handshake failed for '{slug}': {e}")
+        await websocket.close(code=1011)
+        return
+
+    status_line = resp_head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+    if " 101 " not in status_line:
+        srv_writer.close()
+        await websocket.close(code=1011)
+        return
+
+    await websocket.accept()
+
+    async def client_to_local():
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg["type"] == "websocket.disconnect":
+                    srv_writer.write(_encode_ws_frame(0x8, b"", mask=True))
+                    await srv_writer.drain()
+                    break
+                if msg.get("text") is not None:
+                    srv_writer.write(_encode_ws_frame(0x1, msg["text"].encode("utf-8"), mask=True))
+                    await srv_writer.drain()
+                elif msg.get("bytes") is not None:
+                    srv_writer.write(_encode_ws_frame(0x2, msg["bytes"], mask=True))
+                    await srv_writer.drain()
+        except Exception:
+            pass
+
+    async def local_to_client():
+        frag_opcode: Optional[int] = None
+        frag_buf = bytearray()
+        try:
+            while True:
+                fin, opcode, payload = await _read_ws_frame(srv_reader)
+                if opcode == 0x8:  # close
+                    await websocket.close()
+                    break
+                if opcode == 0x9:  # ping -> pong
+                    srv_writer.write(_encode_ws_frame(0xA, payload, mask=True))
+                    await srv_writer.drain()
+                    continue
+                if opcode == 0xA:  # pong
+                    continue
+                if opcode in (0x1, 0x2):
+                    if fin:
+                        if opcode == 0x1:
+                            await websocket.send_text(payload.decode("utf-8", errors="replace"))
+                        else:
+                            await websocket.send_bytes(payload)
+                    else:
+                        frag_opcode = opcode
+                        frag_buf = bytearray(payload)
+                elif opcode == 0x0 and frag_opcode is not None:
+                    frag_buf.extend(payload)
+                    if fin:
+                        if frag_opcode == 0x1:
+                            await websocket.send_text(frag_buf.decode("utf-8", errors="replace"))
+                        else:
+                            await websocket.send_bytes(bytes(frag_buf))
+                        frag_opcode = None
+                        frag_buf.clear()
+        except Exception:
+            pass
+
+    t1 = asyncio.create_task(client_to_local())
+    t2 = asyncio.create_task(local_to_client())
+    try:
+        await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        t1.cancel()
+        t2.cancel()
+        srv_writer.close()
+        try:
+            await srv_writer.wait_closed()
+        except Exception:
+            pass
+
+
+@app.websocket("/{slug}")
+async def ws_proxy_root(websocket: WebSocket, slug: str):
+    await _proxy_ws_to_tunnel(websocket, slug, "")
+
+
+@app.websocket("/{slug}/{rest:path}")
+async def ws_proxy_subpath(websocket: WebSocket, slug: str, rest: str):
+    await _proxy_ws_to_tunnel(websocket, slug, rest)
 
 
 # ===========================================================================
@@ -783,11 +1174,13 @@ async def run_server(
     tcp_port: int,
     token: str,
     domain: str = "s.yourdomain.com",
+    legacy_ssh: bool = False,
 ) -> None:
-    """Runs the main server combining FastAPI and the TCP Host Router."""
-    global TOKEN, DOMAIN
+    """Runs the main server combining FastAPI (with path-based routing) and the optional TCP Host Router."""
+    global TOKEN, DOMAIN, LEGACY_SSH_ENABLED
     TOKEN = token
     DOMAIN = domain
+    LEGACY_SSH_ENABLED = legacy_ssh or os.environ.get("RAYTUNNEL_LEGACY_SSH", "0") == "1"
 
     if not _dashboard_password_set():
         logger.warning(
@@ -799,7 +1192,7 @@ async def run_server(
     http_router = await start_http_routing_server(tcp_port)
 
     config = uvicorn.Config(
-        app, host=host, port=api_port, log_level="info", ws_ping_interval=None
+        app, host=host, port=api_port, log_level="info", ws_ping_interval=25, ws_ping_timeout=20
     )
     server = uvicorn.Server(config)
 

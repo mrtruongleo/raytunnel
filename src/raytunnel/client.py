@@ -1,17 +1,154 @@
 import asyncio
+import json
 import os
+import platform
+import re
 import sys
 import tempfile
 import subprocess
 import shutil
 import logging
 import urllib.parse
+import urllib.request
 from typing import Optional
 import websockets
 from rich.console import Console
 
 console = Console()
 logger = logging.getLogger("raytunnel.client")
+
+
+def _extract_rtc_ip(text: str) -> Optional[str]:
+    """Extract a 100.64.x.x CGNAT IP from rtc CLI output."""
+    match = re.search(r"\b(100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b", text or "")
+    return match.group(1) if match else None
+
+
+def _rtc_asset_name(system_name: Optional[str] = None, machine: Optional[str] = None) -> Optional[str]:
+    """Return the prebuilt rtc binary asset name for the current OS/arch."""
+    os_name = (system_name or platform.system()).lower()
+    arch = (machine or platform.machine()).lower()
+    mapping = {
+        ("linux", "x86_64"): "rtc-linux-amd64",
+        ("linux", "amd64"): "rtc-linux-amd64",
+        ("linux", "aarch64"): "rtc-linux-arm64",
+        ("linux", "arm64"): "rtc-linux-arm64",
+        ("darwin", "arm64"): "rtc-darwin-arm64",
+        ("darwin", "aarch64"): "rtc-darwin-arm64",
+        ("darwin", "x86_64"): "rtc-darwin-amd64",
+        ("darwin", "amd64"): "rtc-darwin-amd64",
+    }
+    return mapping.get((os_name, arch))
+
+
+def _has_usable_tun() -> bool:
+    """Return True if kernel TUN is usable (on Linux, requires writable /dev/net/tun)."""
+    if platform.system().lower() != "linux":
+        return True
+    tun_path = "/dev/net/tun"
+    return os.path.exists(tun_path) and os.access(tun_path, os.R_OK | os.W_OK)
+
+
+def _install_rtc_binary() -> Optional[str]:
+    """Auto-download the prebuilt rtc binary from f.ray.ac/rtc into ~/.local/bin/rtc."""
+    asset = _rtc_asset_name()
+    if not asset:
+        logger.warning("Unsupported platform %s/%s for rtc auto-install.", platform.system(), platform.machine())
+        return None
+    base_url = os.environ.get("RTC_FILES_URL", "https://f.ray.ac/rtc").rstrip("/")
+    target_dir = os.path.expanduser("~/.local/bin")
+    os.makedirs(target_dir, exist_ok=True)
+    target_path = os.path.join(target_dir, "rtc")
+    tmp_path = target_path + ".tmp"
+    url = f"{base_url}/{asset}"
+    try:
+        logger.info("Downloading rtc binary from %s...", url)
+        req = urllib.request.Request(url, headers={"User-Agent": "raytunnel"})
+        with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        if os.path.getsize(tmp_path) < 100_000:
+            os.remove(tmp_path)
+            logger.warning("Downloaded rtc binary too small; aborting.")
+            return None
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, target_path)
+        return target_path
+    except Exception as e:
+        logger.warning("Failed to auto-install rtc binary: %s", e)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return None
+
+
+def setup_rtc_client(apikey: Optional[str] = None, relay: Optional[str] = None) -> Optional[dict]:
+    """
+    Start or attach to the local rtc (raytc) mesh client if configured.
+    Auto-downloads rtc if missing and uses --no-tun in containerised environments
+    (e.g. Google Colab / Kaggle) where /dev/net/tun is unavailable.
+    Returns {"rtc_ip": str, "rtc_hostname": str} or None if unavailable.
+    """
+    apikey = apikey or os.environ.get("RTC_APIKEY")
+    relay = relay or os.environ.get("RTC_RELAY")
+    if not apikey:
+        return None
+
+    rtc_bin = shutil.which("rtc") or next(
+        (p for p in ("/usr/local/bin/rtc", os.path.expanduser("~/.local/bin/rtc")) if os.path.exists(p)),
+        None,
+    )
+    if not rtc_bin:
+        rtc_bin = _install_rtc_binary()
+    if not rtc_bin:
+        logger.warning("RTC_APIKEY provided but 'rtc' binary unavailable; skipping rtc mesh.")
+        return None
+
+    env = os.environ.copy()
+    env["RTC_APIKEY"] = apikey
+    if relay:
+        env["RTC_RELAY"] = relay
+
+    # Check if rtc already has an active IP
+    rtc_ip = None
+    try:
+        res = subprocess.run([rtc_bin, "status"], capture_output=True, text=True, timeout=5, env=env)
+        rtc_ip = _extract_rtc_ip(res.stdout + "\n" + res.stderr)
+    except Exception:
+        pass
+
+    if not rtc_ip:
+        cmd = [rtc_bin, "up", "--apikey", apikey, "--role", "client"]
+        if relay:
+            cmd.extend(["--relay", relay])
+        if not _has_usable_tun():
+            cmd.append("--no-tun")
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env)
+            import time
+            for _ in range(15):
+                time.sleep(1.0)
+                try:
+                    res = subprocess.run([rtc_bin, "status"], capture_output=True, text=True, timeout=5, env=env)
+                    rtc_ip = _extract_rtc_ip(res.stdout + "\n" + res.stderr)
+                    if rtc_ip:
+                        break
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.warning("Failed to launch rtc client: %s", e)
+            return None
+
+    if not rtc_ip:
+        logger.warning("rtc did not report a 100.64.x.x IP within timeout.")
+        return None
+
+    import socket
+    return {
+        "rtc_ip": rtc_ip,
+        "rtc_hostname": socket.gethostname(),
+    }
 
 def setup_ssh_daemon() -> int:
     """
@@ -212,8 +349,8 @@ async def handle_channel(server_url: str, channel_id: str, local_port: int, ssl:
     try:
         # Connect to local port
         reader, writer = await asyncio.open_connection("127.0.0.1", local_port)
-        # Connect to server's data WebSocket
-        ws = await websockets.connect(data_url, open_timeout=30, ping_interval=None)
+        # Connect to server's data WebSocket (with keepalive pings to survive proxies/Cloudflare)
+        ws = await websockets.connect(data_url, open_timeout=30, ping_interval=25, ping_timeout=20)
         # Pipe them
         await pipe_streams(reader, writer, ws)
     except Exception as e:
@@ -230,7 +367,10 @@ async def run_client(
     http_port: int,
     ssh: bool = True,
     subdomain: Optional[str] = None,
-    ssl: bool = True
+    ssl: bool = True,
+    rtc_apikey: Optional[str] = None,
+    rtc_relay: Optional[str] = None,
+    route_mode: str = "path",
 ):
     """
     Main client loop. Connects to server control channel and listens for incoming connections.
@@ -246,7 +386,7 @@ async def run_client(
     if ":" not in control_netloc and not ssl:
         control_netloc = f"{control_netloc}:8001"
 
-    params = {"token": token}
+    params = {"token": token, "route_mode": route_mode}
     if subdomain:
         params["subdomain"] = subdomain
     
@@ -257,6 +397,11 @@ async def run_client(
     ssh_local_port = -1
     if ssh:
         ssh_local_port = setup_ssh_daemon()
+
+    # Setup rtc overlay mesh if requested
+    rtc_info: Optional[dict] = None
+    if rtc_apikey or os.environ.get("RTC_APIKEY"):
+        rtc_info = await asyncio.to_thread(setup_rtc_client, rtc_apikey, rtc_relay)
 
     console.print(f"[cyan]Connecting to tunnel server at {control_url}...[/cyan]")
 
@@ -274,9 +419,8 @@ async def run_client(
 
     while True:
         try:
-            async with websockets.connect(control_url, open_timeout=30) as ws:
+            async with websockets.connect(control_url, open_timeout=30, ping_interval=25, ping_timeout=20) as ws:
                 # Expect welcome message
-                import json
                 welcome_msg = await ws.recv()
                 config = json.loads(welcome_msg)
                 
@@ -287,9 +431,18 @@ async def run_client(
                 allocated_subdomain = config.get("subdomain")
                 allocated_ssh_port = config.get("ssh_port")
                 server_host = server_clean.split(":")[0]
-                public_http_url = f"https://{allocated_subdomain}.{server_host}" if ssl else f"http://{allocated_subdomain}.{server_host}"
+                if route_mode == "subdomain":
+                    public_http_url = (
+                        f"https://{allocated_subdomain}.{server_host}"
+                        if ssl else f"http://{allocated_subdomain}.{server_host}"
+                    )
+                else:
+                    public_http_url = (
+                        f"https://{server_host}/{allocated_subdomain}"
+                        if ssl else f"http://{control_netloc}/{allocated_subdomain}"
+                    )
 
-                if ssh and allocated_ssh_port:
+                if ssh and (allocated_ssh_port or rtc_info):
                     key_path = os.path.expanduser("~/.ssh/raytunnel_id_ed25519")
                     try:
                         with open(key_path, "r") as kf:
@@ -299,12 +452,29 @@ async def run_client(
                 else:
                     private_key_content = ""
 
+                # Report rtc mesh info to server control channel if available
+                if rtc_info:
+                    try:
+                        await ws.send(json.dumps({
+                            "action": "rtc_info",
+                            "rtc_ip": rtc_info["rtc_ip"],
+                            "rtc_hostname": rtc_info.get("rtc_hostname", ""),
+                            "ssh_port": ssh_local_port if ssh_local_port > 0 else 2222,
+                        }))
+                    except Exception as e:
+                        logger.debug("Failed to send rtc_info: %s", e)
+
                 import raytunnel
                 raytunnel.allocated_info = {
                     "subdomain": allocated_subdomain,
+                    "url": public_http_url,
+                    "route_mode": route_mode,
                     "ssh_port": allocated_ssh_port,
-                    "server": server_clean.split(":")[0],
-                    "key": private_key_content
+                    "rtc_ip": rtc_info.get("rtc_ip") if rtc_info else None,
+                    "rtc_hostname": rtc_info.get("rtc_hostname") if rtc_info else None,
+                    "rtc_ssh_port": ssh_local_port if (rtc_info and ssh_local_port > 0) else None,
+                    "server": server_host,
+                    "key": private_key_content,
                 }
                 raytunnel.allocated_event.set()
 
@@ -313,8 +483,17 @@ async def run_client(
                 if not _connected_once:
                     _connected_once = True
                     console.print("\n" + "="*60)
-                    console.print(f"[green]✔ Raytunnel Established Successfully![/green]")
+                    console.print("[green]✔ Raytunnel Established Successfully![/green]")
                     console.print(f"  [bold]HTTP Web App URL:[/bold] [underline]{public_http_url}[/underline]")
+                    if rtc_info:
+                        rtc_port = ssh_local_port if ssh_local_port > 0 else 2222
+                        console.print(
+                            f"  [bold]RTC Mesh SSH:[/bold]     rtc ssh {rtc_info['rtc_ip']} -p {rtc_port}  (or ssh -p {rtc_port} root@{rtc_info['rtc_ip']})"
+                        )
+                    elif allocated_ssh_port:
+                        console.print(
+                            f"  [bold]Legacy TCP SSH:[/bold]   ssh -p {allocated_ssh_port} root@{server_host}"
+                        )
                     console.print("="*60 + "\n")
                 else:
                     logger.info("Raytunnel reconnected: %s", public_http_url)
