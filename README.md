@@ -65,18 +65,20 @@ Sau đây là ví dụ toàn luồng: một **GPU worker chạy OmniVoice trên 
 cat > .env <<'EOF'
 RAYTUNNEL_TOKEN=my_super_secret_token_2024
 DOMAIN=s.yourdomain.com
+RAYTUNNEL_UPSTREAM_TIMEOUT=300
 EOF
 
-# Chạy server với Docker Compose (build từ source hiện tại)
-docker compose up -d --build
+# Kéo image dựng sẵn từ GHCR và khởi chạy (khuyên dùng)
+docker compose pull && docker compose up -d
+# (Nếu muốn build từ source local trong repo: docker compose up -d --build)
 
 # Kiểm tra server sẵn sàng
 curl http://localhost:8001/health
-# → {"status": "ok", "version": "0.2.0", "active_tunnels": 0, "route_mode": "path"}
+# → {"status": "ok", "version": "0.2.2", "active_tunnels": 0, "route_mode": "path"}
 ```
 
 > [!TIP]
-> Dùng Docker Compose? Xem [hướng dẫn đầy đủ ở mục 1](#1-triển-khai-server-trên-proxmox-container--vps) bên dưới.
+> Dùng Docker Compose hoặc muốn cập nhật image mới từ GitHub Actions? Xem [hướng dẫn đầy đủ ở mục 1](#1-triển-khai-server-trên-proxmox-container--vps) và [mục 1.1](#11-cập-nhật-docker-image-lên-bản-mới-github-actions--ghcr) bên dưới.
 
 ---
 
@@ -244,40 +246,114 @@ Bạn có ba cách để chạy server:
    sudo systemctl status raytunnel-server
    ```
 
-#### Cách B: Chạy qua Docker Compose
+#### Cách B: Chạy qua Docker Compose (Khuyên dùng với GHCR Image)
 
-1. Copy file cấu hình môi trường:
-   ```bash
-   cp example-env .env
+1. Tạo file `compose.yaml` trên server (dùng image dựng sẵn từ GitHub Actions):
+   ```yaml
+   services:
+     raytunnel-server:
+       image: ghcr.io/mrtruongleo/raytunnel:latest  # hoặc :main / :v0.2.2 (ghim version)
+       container_name: raytunnel-server
+       restart: unless-stopped
+       ports:
+         - "${PORT:-8001}:8001"               # Cổng chính: WS control/data + Path-Routing HTTP/WS
+         - "${TCP_PORT:-8000}:8000"           # (Tuỳ chọn legacy) Host-header HTTP router
+       volumes:
+         - raytunnel_data:/data               # Lưu mật khẩu dashboard bền vững qua các lần update
+       environment:
+         - RAYTUNNEL_TOKEN=${RAYTUNNEL_TOKEN}
+         - DOMAIN=${DOMAIN:-s.yourdomain.com}
+         - HOST=${HOST:-0.0.0.0}
+         - PORT=${PORT:-8001}
+         - TCP_PORT=${TCP_PORT:-8000}
+         - RAYTUNNEL_DATA_DIR=/data
+         - RAYTUNNEL_LEGACY_SSH=${RAYTUNNEL_LEGACY_SSH:-0}
+         - RAYTUNNEL_UPSTREAM_TIMEOUT=${RAYTUNNEL_UPSTREAM_TIMEOUT:-300}
+
+   volumes:
+     raytunnel_data:
    ```
-2. Chỉnh sửa `.env` với token và domain thực của bạn:
+2. Copy `example-env` thành `.env` (hoặc tự tạo `.env`) và điền token + domain thực:
    ```env
    RAYTUNNEL_TOKEN=your_very_strong_token
    DOMAIN=s.yourdomain.com
+   RAYTUNNEL_UPSTREAM_TIMEOUT=300
    ```
-3. Build và chạy từ thư mục gốc của project:
+3. Kéo image mới nhất và khởi chạy:
    ```bash
-   docker compose up -d --build
+   docker compose pull && docker compose up -d
    ```
+   *(Nếu bạn clone repo và muốn tự build tại máy từ source local, chạy `docker compose up -d --build`.)*
 
 Verify sau khi start:
 ```bash
 docker logs raytunnel-server --tail 20
-curl http://localhost:8001   # → Dashboard hiện "No active tunnels"
+curl http://localhost:8001/health   # → {"status": "ok", "version": "0.2.2", ...}
 ```
 
 > [!WARNING]
-> **Không dùng shell variable** `${RAYTUNNEL_TOKEN:-default}` trong compose.yaml nếu bạn không set env trước khi chạy — sẽ dùng giá trị `default` thay vì token thực. Luôn dùng file `.env` hoặc hardcode trực tiếp.
+> **Không dựa vào giá trị mặc định** `${RAYTUNNEL_TOKEN:-change-me}` trong `compose.yaml`. Luôn khai báo token thực trong file `.env` đặt cùng thư mục với `compose.yaml`.
 
 #### Cách C: Chạy qua Docker CLI trực tiếp
 
 ```bash
-docker run -d --name raytunnel \
-  -p 8000:8000 -p 8001:8001 -p 2200-2300:2200-2300 \
+docker run -d --name raytunnel-server \
+  --restart unless-stopped \
+  -p 8001:8001 \
+  -v raytunnel_data:/data \
   -e RAYTUNNEL_TOKEN="your_very_strong_token" \
   -e DOMAIN="s.yourdomain.com" \
-  ghcr.io/mrtruongleo/raytunnel:main
+  -e RAYTUNNEL_UPSTREAM_TIMEOUT="300" \
+  ghcr.io/mrtruongleo/raytunnel:latest
 ```
+*(Nếu dùng chế độ legacy subdomain/SSH thì thêm `-p 8000:8000 -p 2200-2300:2200-2300 -e RAYTUNNEL_LEGACY_SSH="1"`.)*
+
+#### 1.1 Cập nhật Docker Image lên bản mới (GitHub Actions → GHCR)
+
+Mỗi khi push lên GitHub, workflow `.github/workflows/docker.yml` tự động build & đẩy image lên GitHub Container Registry (`ghcr.io`):
+
+| Sự kiện push | Tags được build & push |
+|--------------|------------------------|
+| Push vào nhánh `main` | `ghcr.io/mrtruongleo/raytunnel:latest`, `ghcr.io/mrtruongleo/raytunnel:main` |
+| Push git tag `vX.Y.Z` | `ghcr.io/mrtruongleo/raytunnel:latest`, `ghcr.io/mrtruongleo/raytunnel:vX.Y.Z` |
+
+**Đăng nhập GHCR (chỉ cần nếu package để Private):**
+```bash
+# Tạo GitHub Personal Access Token (classic) có quyền read:packages
+echo "$GHCR_TOKEN" | docker login ghcr.io -u mrtruongleo --password-stdin
+```
+*(Nếu package ở chế độ Public thì không cần đăng nhập.)*
+
+**Nếu chạy bằng Docker Compose:**
+```bash
+# Đứng tại thư mục chứa compose.yaml trên server
+docker compose pull
+docker compose up -d
+```
+
+**Nếu chạy bằng Docker CLI (`docker run`):**
+```bash
+docker pull ghcr.io/mrtruongleo/raytunnel:latest
+docker stop raytunnel-server && docker rm raytunnel-server
+# Sau đó chạy lại lệnh `docker run` ở Cách C (giữ nguyên `-v raytunnel_data:/data`)
+```
+
+**Xác minh sau khi cập nhật & dọn image cũ:**
+```bash
+curl -s http://localhost:8001/health
+# hoặc kiểm tra qua domain public:
+curl -s https://s.yourdomain.com/health
+# → {"status": "ok", "version": "0.2.2", ...}
+
+# Dọn layer/image cũ không còn dùng
+docker image prune -f
+```
+
+> [!TIP]
+> **Rollback nhanh:** Nếu bản mới gặp sự cố, đổi tag trong `compose.yaml` về bản ổn định trước (ví dụ `ghcr.io/mrtruongleo/raytunnel:v0.2.1`) rồi chạy lại `docker compose pull && docker compose up -d`.
+
+> [!NOTE]
+> Việc restart container `raytunnel-server` chỉ làm gián đoạn tunnel khoảng **~5 giây**. Các worker Colab/Kaggle đang chạy sẽ tự động kết nối lại sau 5 giây — các job nền (như training trên GPU) không bị dừng.
 
 ---
 

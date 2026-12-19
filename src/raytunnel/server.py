@@ -518,6 +518,7 @@ async def ws_control(
     token: str,
     subdomain: Optional[str] = None,
     route_mode: str = "path",
+    ui_mode: str = "0",
 ):
     """
     Control channel for the tunnel client. Authenticates the client, allocates
@@ -615,11 +616,14 @@ async def ws_control(
 
     public_url = f"https://{subdomain}.{DOMAIN}" if route_mode == "subdomain" else f"https://{DOMAIN}/{subdomain}"
 
+    is_ui_mode = str(ui_mode).strip().lower() in ("1", "true", "yes")
+
     # Register tunnel
     active_tunnels[subdomain] = {
         "session_id": session_id,
         "control_ws": websocket,
         "route_mode": route_mode,
+        "ui_mode": is_ui_mode,
         "public_url": public_url,
         "ssh_port": ssh_port,
         "ssh_server": ssh_server,
@@ -629,13 +633,14 @@ async def ws_control(
         "pending_channels": {},
     }
 
-    logger.info(f"Registered tunnel '{subdomain}' (mode={route_mode}, legacy_ssh={ssh_port})")
+    logger.info(f"Registered tunnel '{subdomain}' (mode={route_mode}, ui_mode={is_ui_mode}, legacy_ssh={ssh_port})")
 
     # Notify client of the (possibly re-named) slug
     await websocket.send_json({
         "status": "success",
         "subdomain": subdomain,
         "route_mode": route_mode,
+        "ui_mode": is_ui_mode,
         "public_url": public_url,
         "ssh_port": ssh_port,
         "server": DOMAIN,
@@ -945,16 +950,47 @@ async def _proxy_http_to_tunnel(request: Request, slug: str, rest: str = ""):
             except Exception:
                 pass
 
-    return StreamingResponse(body_stream(), status_code=status_code, headers=resp_headers)
+    resp = StreamingResponse(body_stream(), status_code=status_code, headers=resp_headers)
+    if tunnel.get("ui_mode") and rest == "":
+        resp.set_cookie(
+            key="raytunnel_ui_slug",
+            value=slug,
+            path="/",
+            samesite="lax",
+            httponly=False,
+        )
+    return resp
+
+
+def _resolve_ui_cookie_tunnel(cookies: dict, slug: str) -> Optional[str]:
+    """Return active ui_mode tunnel slug for root-relative asset/API fallback requests."""
+    if slug in active_tunnels or slug in RESERVED_SLUGS:
+        return None
+    ui_slug = (cookies.get("raytunnel_ui_slug") or "").strip()
+    if not ui_slug:
+        return None
+    info = active_tunnels.get(ui_slug)
+    if info and info.get("ui_mode"):
+        return ui_slug
+    return None
 
 
 @app.api_route("/{slug}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
 async def path_proxy_root(request: Request, slug: str):
+    if slug not in active_tunnels:
+        ui_slug = _resolve_ui_cookie_tunnel(request.cookies, slug)
+        if ui_slug:
+            return await _proxy_http_to_tunnel(request, ui_slug, slug)
     return await _proxy_http_to_tunnel(request, slug, "")
 
 
 @app.api_route("/{slug}/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
 async def path_proxy_subpath(request: Request, slug: str, rest: str):
+    if slug not in active_tunnels:
+        ui_slug = _resolve_ui_cookie_tunnel(request.cookies, slug)
+        if ui_slug:
+            full_rest = f"{slug}/{rest}" if rest else slug
+            return await _proxy_http_to_tunnel(request, ui_slug, full_rest)
     return await _proxy_http_to_tunnel(request, slug, rest)
 
 
@@ -1016,7 +1052,14 @@ async def _proxy_ws_to_tunnel(websocket: WebSocket, slug: str, rest: str = ""):
         f"Sec-WebSocket-Key: {ws_key}",
         "Sec-WebSocket-Version: 13",
     ]
-    for hk in ("sec-websocket-protocol", "origin", "cookie", "user-agent"):
+    for hk in (
+        "sec-websocket-protocol",
+        "origin",
+        "cookie",
+        "user-agent",
+        "x-worker-token",
+        "authorization",
+    ):
         hv = websocket.headers.get(hk)
         if hv:
             upgrade_lines.append(f"{hk}: {hv}")
@@ -1107,11 +1150,22 @@ async def _proxy_ws_to_tunnel(websocket: WebSocket, slug: str, rest: str = ""):
 
 @app.websocket("/{slug}")
 async def ws_proxy_root(websocket: WebSocket, slug: str):
+    if slug not in active_tunnels:
+        ui_slug = _resolve_ui_cookie_tunnel(websocket.cookies, slug)
+        if ui_slug:
+            await _proxy_ws_to_tunnel(websocket, ui_slug, slug)
+            return
     await _proxy_ws_to_tunnel(websocket, slug, "")
 
 
 @app.websocket("/{slug}/{rest:path}")
 async def ws_proxy_subpath(websocket: WebSocket, slug: str, rest: str):
+    if slug not in active_tunnels:
+        ui_slug = _resolve_ui_cookie_tunnel(websocket.cookies, slug)
+        if ui_slug:
+            full_rest = f"{slug}/{rest}" if rest else slug
+            await _proxy_ws_to_tunnel(websocket, ui_slug, full_rest)
+            return
     await _proxy_ws_to_tunnel(websocket, slug, rest)
 
 

@@ -1,7 +1,7 @@
 services:
   raytunnel-server:
-    build: .
-    image: raytunnel-server:local
+    # build: .
+    image: ghcr.io/mrtruongleo/raytunnel:latest
     container_name: raytunnel-server
     restart: unless-stopped
     ports:
@@ -17,6 +17,7 @@ services:
       - DOMAIN=${DOMAIN:-s.yourdomain.com}
       - RAYTUNNEL_DATA_DIR=/data
       - RAYTUNNEL_LEGACY_SSH=${RAYTUNNEL_LEGACY_SSH:-0}
+      - RAYTUNNEL_UPSTREAM_TIMEOUT=${RAYTUNNEL_UPSTREAM_TIMEOUT:-300}
 
 volumes:
   raytunnel_data:

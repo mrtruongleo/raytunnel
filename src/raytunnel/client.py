@@ -8,6 +8,7 @@ import tempfile
 import subprocess
 import shutil
 import logging
+import threading
 import urllib.parse
 import urllib.request
 from typing import Optional
@@ -378,6 +379,10 @@ async def run_client(
     rtc_apikey: Optional[str] = None,
     rtc_relay: Optional[str] = None,
     route_mode: str = "path",
+    allocated_info_ref: Optional[dict] = None,
+    allocated_event_ref: Optional[threading.Event] = None,
+    update_global: bool = True,
+    ui_mode: bool = False,
 ):
     """
     Main client loop. Connects to server control channel and listens for incoming connections.
@@ -396,6 +401,8 @@ async def run_client(
     params = {"token": token, "route_mode": route_mode}
     if subdomain:
         params["subdomain"] = subdomain
+    if ui_mode:
+        params["ui_mode"] = "1"
     
     query_str = urllib.parse.urlencode(params)
     control_url = f"{ws_scheme}://{control_netloc}/ws/control?{query_str}"
@@ -477,11 +484,11 @@ async def run_client(
                     except Exception as e:
                         logger.debug("Failed to send rtc_info: %s", e)
 
-                import raytunnel
-                raytunnel.allocated_info = {
+                info_payload = {
                     "subdomain": allocated_subdomain,
                     "url": public_http_url,
                     "route_mode": route_mode,
+                    "ui_mode": ui_mode,
                     "ssh_port": allocated_ssh_port,
                     "rtc_ip": rtc_info.get("rtc_ip") if rtc_info else None,
                     "rtc_hostname": rtc_info.get("rtc_hostname") if rtc_info else None,
@@ -489,7 +496,15 @@ async def run_client(
                     "server": server_host,
                     "key": private_key_content,
                 }
-                raytunnel.allocated_event.set()
+                if allocated_info_ref is not None:
+                    allocated_info_ref.clear()
+                    allocated_info_ref.update(info_payload)
+                if allocated_event_ref is not None:
+                    allocated_event_ref.set()
+                if update_global:
+                    import raytunnel
+                    raytunnel.allocated_info = info_payload
+                    raytunnel.allocated_event.set()
 
                 # Only print the full banner on the very first successful connection.
                 # Subsequent reconnects just log quietly to avoid spamming output.
