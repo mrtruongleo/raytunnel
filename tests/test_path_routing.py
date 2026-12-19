@@ -1,10 +1,14 @@
 import asyncio
+import hashlib
 import json
+import os
+import socket
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -99,4 +103,171 @@ def test_rtc_helpers():
     assert _rtc_asset_name("Darwin", "arm64") == "rtc-darwin-arm64"
     assert _rtc_asset_name("Darwin", "x86_64") == "rtc-darwin-amd64"
     assert _rtc_asset_name("Windows", "AMD64") is None
+
+
+def test_pipe_websocket_tcp_chunks_large_initial_data():
+    async def _run():
+        payload = os.urandom(2 * 1024 * 1024 + 12345)
+        sent_frames = []
+
+        class FakeWS:
+            async def send_bytes(self, data: bytes):
+                sent_frames.append(data)
+
+            async def receive_bytes(self) -> bytes:
+                await asyncio.sleep(0.05)
+                return b""
+
+            async def close(self):
+                pass
+
+        sock_a, sock_b = socket.socketpair()
+        sock_a.setblocking(False)
+        sock_b.setblocking(False)
+        reader, writer = await asyncio.open_connection(sock=sock_a, limit=262144)
+        _, peer_writer = await asyncio.open_connection(sock=sock_b, limit=262144)
+        peer_writer.close()
+
+        await rt_server.pipe_websocket_tcp(FakeWS(), reader, writer, initial_data=payload)
+        assert sent_frames, "Expected frames to be sent"
+        assert max(len(f) for f in sent_frames) <= rt_server.WS_CHUNK_SIZE
+        assert b"".join(sent_frames) == payload
+
+    asyncio.run(_run())
+
+
+def test_proxy_http_streaming_large_post_and_chunked():
+    received = {}
+
+    class UploadHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                chunks = []
+                while True:
+                    line = self.rfile.readline()
+                    if not line:
+                        break
+                    size = int(line.split(b";", 1)[0].strip(), 16)
+                    if size == 0:
+                        self.rfile.readline()
+                        break
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.read(2)
+                body = b"".join(chunks)
+            else:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+
+            digest = hashlib.sha256(body).hexdigest()
+            received[self.path] = (len(body), digest)
+            resp = json.dumps({"len": len(body), "sha256": digest}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), UploadHandler)
+    local_port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+
+    async def _run_case(path: str, payload: bytes, send_chunked: bool):
+        frame_sizes = []
+        slug = "rvctest"
+
+        class BridgeWS:
+            def __init__(self, up_reader, up_writer):
+                self._up_reader = up_reader
+                self._up_writer = up_writer
+                self._to_srv: asyncio.Queue[bytes] = asyncio.Queue()
+                self._pump_task = asyncio.create_task(self._forward_upstream())
+
+            async def _forward_upstream(self):
+                try:
+                    while True:
+                        chunk = await self._up_reader.read(rt_server.WS_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        await self._to_srv.put(chunk)
+                finally:
+                    await self._to_srv.put(b"")
+
+            async def send_bytes(self, data: bytes):
+                frame_sizes.append(len(data))
+                self._up_writer.write(data)
+                await self._up_writer.drain()
+
+            async def receive_bytes(self) -> bytes:
+                return await self._to_srv.get()
+
+            async def close(self):
+                self._pump_task.cancel()
+                self._up_writer.close()
+
+        channel_tasks = []
+
+        class FakeControlWS:
+            async def send_json(self, msg: dict):
+                channel_id = msg["channel_id"]
+                info = rt_server.active_tunnels[slug]["pending_channels"].pop(channel_id)
+                up_reader, up_writer = await asyncio.open_connection("127.0.0.1", local_port)
+                ws = BridgeWS(up_reader, up_writer)
+                if not info["connected_fut"].done():
+                    info["connected_fut"].set_result(True)
+
+                async def _pipe():
+                    try:
+                        await rt_server.pipe_websocket_tcp(
+                            ws, info["tcp_reader"], info["tcp_writer"], info["initial_data"]
+                        )
+                    finally:
+                        if not info["close_fut"].done():
+                            info["close_fut"].set_result(True)
+
+                channel_tasks.append(asyncio.create_task(_pipe()))
+
+        rt_server.active_tunnels[slug] = {
+            "session_id": "test-session",
+            "control_ws": FakeControlWS(),
+            "pending_channels": {},
+        }
+        try:
+            transport = httpx.ASGITransport(app=rt_server.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                if send_chunked:
+                    async def _gen():
+                        view = memoryview(payload)
+                        step = 131072
+                        for i in range(0, len(view), step):
+                            yield bytes(view[i:i + step])
+
+                    resp = await ac.post(f"/{slug}{path}", content=_gen())
+                else:
+                    resp = await ac.post(
+                        f"/{slug}{path}",
+                        content=payload,
+                        headers={"Content-Length": str(len(payload))},
+                    )
+            assert resp.status_code == 200, resp.text
+            expected_sha = hashlib.sha256(payload).hexdigest()
+            assert resp.json() == {"len": len(payload), "sha256": expected_sha}
+            assert received[path] == (len(payload), expected_sha)
+            assert frame_sizes, "Expected WebSocket frames"
+            assert max(frame_sizes) <= rt_server.WS_CHUNK_SIZE
+        finally:
+            rt_server.active_tunnels.pop(slug, None)
+            if channel_tasks:
+                await asyncio.gather(*channel_tasks, return_exceptions=True)
+
+    try:
+        big_payload = os.urandom(2560 * 1024)  # 2.5 MiB
+        asyncio.run(_run_case("/upload_cl", big_payload, send_chunked=False))
+        asyncio.run(_run_case("/upload_chunked", big_payload, send_chunked=True))
+    finally:
+        httpd.shutdown()
 

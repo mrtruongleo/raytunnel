@@ -45,6 +45,8 @@ TOKEN = "secret-tunnel-token"
 DOMAIN = "s.yourdomain.com"
 LEGACY_SSH_ENABLED = os.environ.get("RAYTUNNEL_LEGACY_SSH", "0") == "1"
 RESERVED_SLUGS = {"ws", "dashboard", "health", "api", "favicon.ico", "robots.txt"}
+WS_CHUNK_SIZE = 65536  # 64 KiB — safely below websockets' default 1 MiB max_size
+UPSTREAM_HEADER_TIMEOUT = float(os.environ.get("RAYTUNNEL_UPSTREAM_TIMEOUT", "300"))
 
 # ---------------------------------------------------------------------------
 # Dashboard auth — password stored as a bcrypt-compatible PBKDF2 hash.
@@ -181,9 +183,11 @@ async def pipe_websocket_tcp(
     async def tcp_to_ws() -> None:
         try:
             if initial_data:
-                await ws.send_bytes(initial_data)
+                view = memoryview(initial_data)
+                for offset in range(0, len(view), WS_CHUNK_SIZE):
+                    await ws.send_bytes(bytes(view[offset:offset + WS_CHUNK_SIZE]))
             while True:
-                data = await tcp_reader.read(4096)
+                data = await tcp_reader.read(WS_CHUNK_SIZE)
                 if not data:
                     break
                 await ws.send_bytes(data)
@@ -733,8 +737,8 @@ async def _open_tunnel_channel(tunnel: Dict[str, Any], channel_type: str, initia
     sock_a.setblocking(False)
     sock_b.setblocking(False)
 
-    local_reader, local_writer = await asyncio.open_connection(sock=sock_a)
-    srv_reader, srv_writer = await asyncio.open_connection(sock=sock_b)
+    local_reader, local_writer = await asyncio.open_connection(sock=sock_a, limit=262144)
+    srv_reader, srv_writer = await asyncio.open_connection(sock=sock_b, limit=262144)
 
     channel_id = str(uuid.uuid4())
     loop = asyncio.get_running_loop()
@@ -800,7 +804,22 @@ async def _proxy_http_to_tunnel(request: Request, slug: str, rest: str = ""):
     if request.url.query:
         target_path = f"{target_path}?{request.url.query}"
 
-    body = await request.body()
+    raw_content_length = request.headers.get("content-length")
+    req_content_length: Optional[int] = None
+    if raw_content_length is not None:
+        try:
+            req_content_length = int(raw_content_length)
+        except ValueError:
+            req_content_length = None
+
+    is_req_chunked = "chunked" in request.headers.get("transfer-encoding", "").lower()
+    has_req_body = (
+        (req_content_length is not None and req_content_length > 0)
+        or is_req_chunked
+        or (req_content_length is None and request.method in ("POST", "PUT", "PATCH"))
+    )
+    use_chunked_upload = has_req_body and req_content_length is None
+
     lines = [f"{request.method} {target_path} HTTP/1.1", "Host: 127.0.0.1", "Connection: close"]
     for k, v in request.headers.items():
         lk = k.lower()
@@ -808,19 +827,52 @@ async def _proxy_http_to_tunnel(request: Request, slug: str, rest: str = ""):
             continue
         lines.append(f"{k}: {v}")
     lines.append("Accept-Encoding: identity")
-    if body or request.method in ("POST", "PUT", "PATCH"):
-        lines.append(f"Content-Length: {len(body)}")
-    raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+    if use_chunked_upload:
+        lines.append("Transfer-Encoding: chunked")
+    elif req_content_length is not None:
+        lines.append(f"Content-Length: {req_content_length}")
+    elif request.method in ("POST", "PUT", "PATCH"):
+        lines.append("Content-Length: 0")
+    header_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
     try:
-        srv_reader, srv_writer, _ = await _open_tunnel_channel(tunnel, "http", raw_req)
+        srv_reader, srv_writer, _ = await _open_tunnel_channel(tunnel, "http", header_bytes)
     except Exception as e:
         logger.warning(f"[PATH-PROXY] Failed opening channel for '{slug}': {e}")
         return Response(content=b"502 Tunnel Disconnected", status_code=502)
 
+    async def _pump_request_body() -> None:
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                if use_chunked_upload:
+                    srv_writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                else:
+                    srv_writer.write(chunk)
+                await srv_writer.drain()
+            if use_chunked_upload:
+                srv_writer.write(b"0\r\n\r\n")
+                await srv_writer.drain()
+        except Exception as e:
+            logger.debug(f"[PATH-PROXY] Request body pump error for '{slug}': {e}")
+
+    pump_task: Optional[asyncio.Task] = None
+    if has_req_body:
+        pump_task = asyncio.create_task(_pump_request_body())
+
     try:
-        header_block = await asyncio.wait_for(srv_reader.readuntil(b"\r\n\r\n"), timeout=30.0)
+        header_block = await asyncio.wait_for(
+            srv_reader.readuntil(b"\r\n\r\n"),
+            timeout=UPSTREAM_HEADER_TIMEOUT,
+        )
     except Exception as e:
+        if pump_task is not None and not pump_task.done():
+            pump_task.cancel()
+            try:
+                await pump_task
+            except (asyncio.CancelledError, Exception):
+                pass
         srv_writer.close()
         logger.warning(f"[PATH-PROXY] Upstream header error for '{slug}': {e}")
         return Response(content=b"502 Upstream Error", status_code=502)
@@ -852,6 +904,12 @@ async def _proxy_http_to_tunnel(request: Request, slug: str, rest: str = ""):
         resp_headers[hk_s] = hv_s
 
     if request.method == "HEAD":
+        if pump_task is not None and not pump_task.done():
+            pump_task.cancel()
+            try:
+                await pump_task
+            except (asyncio.CancelledError, Exception):
+                pass
         srv_writer.close()
         return Response(content=b"", status_code=status_code, headers=resp_headers)
 
@@ -863,18 +921,24 @@ async def _proxy_http_to_tunnel(request: Request, slug: str, rest: str = ""):
             elif content_length is not None:
                 remaining = content_length
                 while remaining > 0:
-                    data = await srv_reader.read(min(16384, remaining))
+                    data = await srv_reader.read(min(WS_CHUNK_SIZE, remaining))
                     if not data:
                         break
                     remaining -= len(data)
                     yield data
             else:
                 while True:
-                    data = await srv_reader.read(16384)
+                    data = await srv_reader.read(WS_CHUNK_SIZE)
                     if not data:
                         break
                     yield data
         finally:
+            if pump_task is not None and not pump_task.done():
+                pump_task.cancel()
+                try:
+                    await pump_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             srv_writer.close()
             try:
                 await srv_writer.wait_closed()
@@ -1192,7 +1256,13 @@ async def run_server(
     http_router = await start_http_routing_server(tcp_port)
 
     config = uvicorn.Config(
-        app, host=host, port=api_port, log_level="info", ws_ping_interval=25, ws_ping_timeout=20
+        app,
+        host=host,
+        port=api_port,
+        log_level="info",
+        ws_ping_interval=25,
+        ws_ping_timeout=20,
+        ws_max_size=67108864,
     )
     server = uvicorn.Server(config)
 

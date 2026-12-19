@@ -16,6 +16,7 @@ from rich.console import Console
 
 console = Console()
 logger = logging.getLogger("raytunnel.client")
+WS_CHUNK_SIZE = 65536  # 64 KiB — safely below websockets' default 1 MiB max_size
 
 
 def _extract_rtc_ip(text: str) -> Optional[str]:
@@ -293,7 +294,7 @@ async def pipe_streams(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
     async def tcp_to_ws():
         try:
             while True:
-                data = await reader.read(4096)
+                data = await reader.read(WS_CHUNK_SIZE)
                 if not data:
                     break
                 await ws.send(data)
@@ -350,7 +351,13 @@ async def handle_channel(server_url: str, channel_id: str, local_port: int, ssl:
         # Connect to local port
         reader, writer = await asyncio.open_connection("127.0.0.1", local_port)
         # Connect to server's data WebSocket (with keepalive pings to survive proxies/Cloudflare)
-        ws = await websockets.connect(data_url, open_timeout=30, ping_interval=25, ping_timeout=20)
+        ws = await websockets.connect(
+            data_url,
+            open_timeout=30,
+            ping_interval=25,
+            ping_timeout=20,
+            max_size=None,
+        )
         # Pipe them
         await pipe_streams(reader, writer, ws)
     except Exception as e:
@@ -419,7 +426,13 @@ async def run_client(
 
     while True:
         try:
-            async with websockets.connect(control_url, open_timeout=30, ping_interval=25, ping_timeout=20) as ws:
+            async with websockets.connect(
+                control_url,
+                open_timeout=30,
+                ping_interval=25,
+                ping_timeout=20,
+                max_size=None,
+            ) as ws:
                 # Expect welcome message
                 welcome_msg = await ws.recv()
                 config = json.loads(welcome_msg)

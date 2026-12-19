@@ -3,7 +3,7 @@ import threading
 from typing import Optional
 from raytunnel.client import run_client
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 allocated_info = {}
 # Event that is set once allocated_info has been populated by the client.
 # Call allocated_event.wait(timeout=N) in the caller to block until the
